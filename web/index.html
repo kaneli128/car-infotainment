@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<title>车载娱乐系统 · Head Unit</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.2"/><path d="M12 3v5.8M12 15.2V21"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <b>车载娱乐系统</b>
+        <small>HEAD UNIT · SOURCE CONTROL</small>
+      </div>
+    </div>
+
+    <div class="notice-wrap">
+      <span class="notice" id="notice">等待服务器数据…</span>
+    </div>
+
+    <div class="topbar-right">
+      <span class="pill" id="clients">在线 —</span>
+      <span class="conn" id="conn"><i></i><em>连接中</em></span>
+      <time id="clock">--:--</time>
+    </div>
+  </header>
+
+  <main>
+    <nav class="rail" aria-label="音源">
+      <button class="src" data-action="select_source" data-source="radio">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="8.5" width="19" height="12" rx="2.5"/>
+          <path d="M7 5.5l10-3"/><circle cx="8" cy="14.5" r="2.2"/><path d="M14 12.5h4M14 16.5h4"/>
+        </svg>
+        <span>收音机</span>
+      </button>
+      <button class="src" data-action="select_source" data-source="usb">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 21V4"/><path d="M12 7l3.5-2.5L19 7"/><circle cx="12" cy="20.2" r="1.2" fill="currentColor" stroke="none"/>
+          <path d="M12 13.5l-4.5-3"/><rect x="5" y="8.4" width="3.4" height="3.4" rx="0.8"/><path d="M12 16l4-2.6"/>
+        </svg>
+        <span>USB</span>
+      </button>
+      <button class="src" data-action="select_source" data-source="bluetooth">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 6.5l9 9-4.5 3.6V4.9L17 8.5l-9 9"/>
+        </svg>
+        <span>蓝牙</span>
+      </button>
+      <button class="src" data-action="select_source" data-source="ipod">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="6.5" y="2.5" width="11" height="19" rx="3"/><circle cx="12" cy="15" r="3.4"/><path d="M9 6.5h6"/>
+        </svg>
+        <span>iPod</span>
+      </button>
+      <button class="src" data-action="select_source" data-source="aux">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="8.2"/><circle cx="12" cy="12" r="3.2"/><path d="M12 3.8v2.4M12 17.8v2.4"/>
+        </svg>
+        <span>AUX</span>
+      </button>
+      <button class="src" data-action="select_source" data-source="navigation">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 21.2s6.2-5.5 6.2-10.2A6.2 6.2 0 0 0 5.8 11c0 4.7 6.2 10.2 6.2 10.2z"/>
+          <circle cx="12" cy="10.6" r="2.2"/>
+        </svg>
+        <span>导航</span>
+      </button>
+    </nav>
+
+    <section class="stage">
+      <div class="art" id="art">
+        <div class="art-glow"></div>
+        <div class="art-glyph" id="artGlyph"></div>
+        <div class="art-badge" id="artBadge">—</div>
+      </div>
+
+      <div class="meta">
+        <div class="badge" id="badge">—</div>
+        <h1 id="title">等待服务器数据…</h1>
+        <p class="artist" id="artist">&nbsp;</p>
+        <p class="album" id="album">&nbsp;</p>
+      </div>
+
+      <div class="progress" id="progress">
+        <div class="track" id="track">
+          <div class="fill" id="fill"></div>
+          <div class="knob" id="knob"></div>
+        </div>
+        <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+      </div>
+
+      <div class="transport">
+        <button class="tbtn" data-action="toggle_shuffle" id="shuffleBtn" title="随机播放">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 4l3 3-3 3"/><path d="M16 14l3 3-3 3"/><path d="M4 7h4l7 10h5"/><path d="M4 17h4l2-2.8"/>
+          </svg>
+        </button>
+        <button class="tbtn" data-action="prev" id="prevBtn" title="上一曲">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h2v14H7zM19 5v14L9.5 12z"/></svg>
+        </button>
+        <button class="tbtn primary" data-action="play_pause" id="playBtn" title="播放 / 暂停">
+          <svg viewBox="0 0 24 24" fill="currentColor" id="playIcon"><path d="M8 5v14l11-7z"/></svg>
+        </button>
+        <button class="tbtn" data-action="next" id="nextBtn" title="下一曲">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15 5h2v14h-2zM5 5v14l9.5-7z"/></svg>
+        </button>
+        <button class="tbtn" data-action="cycle_repeat" id="repeatBtn" title="播放模式">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 10a6 6 0 0 1 6-6h8"/><path d="M15 1.5L18.5 4 15 6.5"/>
+            <path d="M20 14a6 6 0 0 1-6 6H6"/><path d="M9 22.5L5.5 20 9 17.5"/>
+          </svg>
+          <em id="repeatOne" class="one">1</em>
+        </button>
+      </div>
+
+      <div class="telemetry">
+        <span><small>服务端运行</small><b id="tUptime">—</b></span>
+        <span><small>在线客户端</small><b id="tClients">—</b></span>
+        <span><small>状态版本</small><b id="tRev">—</b></span>
+        <span><small>推送频率</small><b>4 Hz</b></span>
+      </div>
+    </section>
+
+    <aside class="panel" id="panel" aria-label="音源面板"></aside>
+  </main>
+
+  <footer class="bottombar">
+    <div class="vol">
+      <button class="vbtn" data-action="toggle_mute" id="muteBtn" title="静音">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 9.5h3l4.5-4v13L7 14.5H4z"/>
+          <path id="wave1" d="M16 8.5a4.6 4.6 0 0 1 0 7"/>
+          <path id="wave2" d="M18.6 6.2a8 8 0 0 1 0 11.6"/>
+          <path id="muteCross" d="M4 4l16 16"/>
+        </svg>
+      </button>
+      <button class="vbtn sm" data-action="volume_step" data-delta="-1" title="减小音量">−</button>
+      <div class="vol-slider">
+        <input type="range" min="0" max="40" step="1" value="22" id="volume" aria-label="音量" />
+        <div class="vol-track"><i id="volFill"></i></div>
+      </div>
+      <button class="vbtn sm" data-action="volume_step" data-delta="1" title="增大音量">+</button>
+      <div class="vol-val"><b id="volVal">—</b><small>音量</small></div>
+    </div>
+    <div class="hint">
+      <kbd>←</kbd><kbd>→</kbd> 切歌 · <kbd>空格</kbd> 播放/暂停 · <kbd>↑</kbd><kbd>↓</kbd> 音量
+    </div>
+  </footer>
+
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
