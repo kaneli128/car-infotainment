@@ -1,4 +1,4 @@
-//! 收音机模块 · 串口链路层
+//! 音频模块 · 串口链路层
 //!
 //! 上下行同构的一种帧：
 //!
@@ -23,6 +23,14 @@ pub const OVERHEAD: usize = 4;
 /// payload 上限（LEN 是单字节）
 pub const MAX_PAYLOAD: usize = 255;
 
+// ---- 音源 / 媒体 section 线码（两者共用同一张表）----
+pub const SRC_RADIO: u8 = 0;
+pub const SRC_USB: u8 = 1;
+pub const SRC_BLUETOOTH: u8 = 2;
+pub const SRC_IPOD: u8 = 3;
+pub const SRC_AUX: u8 = 4;
+pub const SRC_NAVIGATION: u8 = 5;
+
 // ---- 上行消息号（模块 → 主机）----
 pub const UP_STATUS: u8 = 0x01;
 pub const UP_NAME: u8 = 0x02;
@@ -32,6 +40,13 @@ pub const UP_STATION: u8 = 0x05;
 pub const UP_LIST_SYNC: u8 = 0x06;
 pub const UP_ACK: u8 = 0x07;
 pub const UP_INFO: u8 = 0x08;
+pub const UP_SOURCE: u8 = 0x09;
+pub const UP_PLAYER: u8 = 0x0A;
+pub const UP_TRACK: u8 = 0x0B;
+pub const UP_BT_DEVICE: u8 = 0x0C;
+pub const UP_BT_STATE: u8 = 0x0D;
+pub const UP_AUX: u8 = 0x0E;
+pub const UP_CAPS: u8 = 0x0F;
 
 // ---- 下行消息号（主机 → 模块）----
 pub const DOWN_SET_BAND: u8 = 0x81;
@@ -44,6 +59,17 @@ pub const DOWN_SET_VOLUME: u8 = 0x87;
 pub const DOWN_SET_MUTE: u8 = 0x88;
 pub const DOWN_QUERY_STATUS: u8 = 0x90;
 pub const DOWN_QUERY_LIST: u8 = 0x91;
+pub const DOWN_SET_SOURCE: u8 = 0x92;
+pub const DOWN_PLAY_PAUSE: u8 = 0x93;
+pub const DOWN_NEXT: u8 = 0x94;
+pub const DOWN_PREV: u8 = 0x95;
+pub const DOWN_SEEK_MEDIA: u8 = 0x96;
+pub const DOWN_SELECT_TRACK: u8 = 0x97;
+pub const DOWN_TOGGLE_SHUFFLE: u8 = 0x98;
+pub const DOWN_CYCLE_REPEAT: u8 = 0x99;
+pub const DOWN_CONNECT_DEVICE: u8 = 0x9A;
+pub const DOWN_SET_AUX_GAIN: u8 = 0x9B;
+pub const DOWN_QUERY_ALL: u8 = 0x9C;
 
 /// 波段编码
 pub const BAND_FM: u8 = 0x00;
@@ -54,14 +80,121 @@ pub const FLAG_STEREO: u8 = 1 << 0;
 pub const FLAG_LOCKED: u8 = 1 << 1;
 pub const FLAG_PLAYING: u8 = 1 << 2;
 pub const FLAG_RDS: u8 = 1 << 3;
+/// 全局静音。静音不改变 bit2 的"音频输出开启"语义。
+pub const FLAG_MUTED: u8 = 1 << 4;
+
+/// PLAYER 帧 flags 位定义
+pub const PLAYER_PLAYING: u8 = 1 << 0;
+pub const PLAYER_SHUFFLE: u8 = 1 << 1;
+
+/// 循环模式
+#[allow(dead_code)]
+pub const REPEAT_OFF: u8 = 0;
+#[allow(dead_code)]
+pub const REPEAT_ALL: u8 = 1;
+pub const REPEAT_ONE: u8 = 2;
 
 /// LIST_SYNC mask 位定义
 pub const SYNC_STATIONS: u8 = 1 << 0;
 pub const SYNC_PRESETS: u8 = 1 << 1;
+pub const SYNC_USB_TRACKS: u8 = 1 << 2;
+pub const SYNC_IPOD_TRACKS: u8 = 1 << 3;
+pub const SYNC_BT_TRACKS: u8 = 1 << 4;
+pub const SYNC_BT_DEVICES: u8 = 1 << 5;
+/// 当前协议认识的列表位；其余位一律按非法丢弃。
+pub const SYNC_KNOWN_MASK: u8 =
+    SYNC_STATIONS | SYNC_PRESETS | SYNC_USB_TRACKS | SYNC_IPOD_TRACKS | SYNC_BT_TRACKS | SYNC_BT_DEVICES;
 
 /// LIST_SYNC phase 取值
 pub const SYNC_BEGIN: u8 = 0x00;
 pub const SYNC_END: u8 = 0x01;
+
+/// CAPS.present_mask 位定义：模块当前接得上的音源。
+#[allow(dead_code)]
+pub const PRESENT_RADIO: u8 = 1 << 0;
+#[allow(dead_code)]
+pub const PRESENT_USB: u8 = 1 << 1;
+#[allow(dead_code)]
+pub const PRESENT_BLUETOOTH: u8 = 1 << 2;
+#[allow(dead_code)]
+pub const PRESENT_IPOD: u8 = 1 << 3;
+pub const PRESENT_AUX: u8 = 1 << 4;
+#[allow(dead_code)]
+pub const PRESENT_NAVIGATION: u8 = 1 << 5;
+
+/// 当前协议版本。
+#[allow(dead_code)]
+pub const PROTO_VERSION: u8 = 2;
+
+/// 蓝牙设备类型线码。
+pub const BT_KIND_PHONE: u8 = 0x00;
+pub const BT_KIND_SPEAKER: u8 = 0x01;
+
+/// 单条 TRACK 文本字段上限（按 UTF-8 字节计）。
+pub const MAX_TRACK_TITLE: usize = 96;
+pub const MAX_TRACK_ARTIST: usize = 64;
+pub const MAX_TRACK_ALBUM: usize = 80;
+/// 蓝牙设备名上限。
+pub const MAX_BT_NAME: usize = 64;
+
+/// 媒体 section。线码与 [`SRC_USB`] / [`SRC_BLUETOOTH`] / [`SRC_IPOD`] 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSection {
+    Usb,
+    Bluetooth,
+    Ipod,
+}
+
+impl MediaSection {
+    pub fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            SRC_USB => Some(Self::Usb),
+            SRC_BLUETOOTH => Some(Self::Bluetooth),
+            SRC_IPOD => Some(Self::Ipod),
+            _ => None,
+        }
+    }
+
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Usb => SRC_USB,
+            Self::Bluetooth => SRC_BLUETOOTH,
+            Self::Ipod => SRC_IPOD,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Bluetooth => "蓝牙",
+            Self::Ipod => "iPod",
+        }
+    }
+}
+
+/// 蓝牙设备类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtKind {
+    Phone,
+    Speaker,
+}
+
+impl BtKind {
+    pub fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            BT_KIND_PHONE => Some(Self::Phone),
+            BT_KIND_SPEAKER => Some(Self::Speaker),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Speaker => "speaker",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
@@ -73,6 +206,14 @@ pub enum LinkError {
     UnknownMsg(u8),
     /// 未知枚举取值（波段、方向等）
     BadField(&'static str, u8),
+    /// 文本字段超过协议上限
+    Overlong {
+        field: &'static str,
+        max: usize,
+        got: usize,
+    },
+    /// 字段解析完后还有多余字节
+    Trailing { msg: u8, parsed: usize, got: usize },
 }
 
 impl fmt::Display for LinkError {
@@ -84,6 +225,12 @@ impl fmt::Display for LinkError {
             }
             LinkError::UnknownMsg(m) => write!(f, "未知消息号 0x{m:02X}"),
             LinkError::BadField(name, v) => write!(f, "字段 {name} 取值非法 0x{v:02X}"),
+            LinkError::Overlong { field, max, got } => {
+                write!(f, "字段 {field} 过长（{got} > {max}）")
+            }
+            LinkError::Trailing { msg, parsed, got } => {
+                write!(f, "消息 0x{msg:02X} 有 {got} 字节，解析完 {parsed} 字节后仍有多余数据")
+            }
         }
     }
 }
@@ -127,6 +274,8 @@ pub struct Status {
     pub locked: bool,
     pub playing: bool,
     pub rds_valid: bool,
+    /// 全局静音。音量与静音都以模块上报为准。
+    pub muted: bool,
 }
 
 /// 一条已解码的上行消息
@@ -146,11 +295,11 @@ pub enum UpMsg {
         freq_raw: u16,
         name: String,
     },
-    /// 列表传输边界：`begin` 为真表示模块即将重传 mask 指定的列表
+    /// 列表传输边界：`begin` 为真表示模块即将重传 `mask` 指定的列表。
+    /// 一次传输只允许一个列表位（由 `decode` 校验）。
     ListSync {
         begin: bool,
-        stations: bool,
-        presets: bool,
+        mask: u8,
     },
     Ack {
         seq: u8,
@@ -158,6 +307,47 @@ pub enum UpMsg {
         ok: bool,
     },
     ModuleInfo(String),
+    /// 当前音源
+    Source {
+        source: u8,
+    },
+    /// 某个媒体 section 的播放状态快照
+    Player {
+        section: MediaSection,
+        index: u16,
+        position_ms: u32,
+        duration_ms: u32,
+        playing: bool,
+        shuffle: bool,
+        repeat: u8,
+    },
+    /// 某个媒体 section 曲库里的一条
+    Track {
+        section: MediaSection,
+        index: u16,
+        duration_ms: u32,
+        title: String,
+        artist: String,
+        album: String,
+    },
+    BtDevice {
+        device_id: u8,
+        kind: BtKind,
+        name: String,
+    },
+    BtState {
+        connected: bool,
+        device_id: u8,
+    },
+    Aux {
+        gain: u8,
+        level: u8,
+    },
+    /// 协议版本 + 当前可用音源位图
+    Caps {
+        proto: u8,
+        present: u8,
+    },
 }
 
 /// 线码频率还原成 MHz / kHz 浮点值。
@@ -172,7 +362,7 @@ pub fn freq_from_wire(band: u8, raw: u16) -> f64 {
 pub fn freq_to_wire(band: u8, freq: f64) -> u16 {
     let raw = match band {
         BAND_AM => freq.round(),
-        _ => freq * 10.0,
+        _ => (freq * 10.0).round(),
     };
     raw.clamp(0.0, u16::MAX as f64) as u16
 }
@@ -195,6 +385,72 @@ fn text(payload: &[u8], from: usize) -> String {
 
 fn be16(payload: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([payload[at], payload[at + 1]])
+}
+
+/// 带边界检查的字段游标。所有变长/多字节消息都从这里读，
+/// 保证"少字节"和"多字节"都能在解码阶段被抓住。
+struct Cursor<'a> {
+    data: &'a [u8],
+    at: usize,
+    msg: u8,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8], msg: u8) -> Self {
+        Self { data, at: 0, msg }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], LinkError> {
+        if self.at + n > self.data.len() {
+            return Err(LinkError::Truncated {
+                msg: self.msg,
+                need: self.at + n,
+                got: self.data.len(),
+            });
+        }
+        let out = &self.data[self.at..self.at + n];
+        self.at += n;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8, LinkError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn be16(&mut self) -> Result<u16, LinkError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn be32(&mut self) -> Result<u32, LinkError> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn text(&mut self, field: &'static str, max: usize) -> Result<String, LinkError> {
+        let len = self.u8()? as usize;
+        if len > max {
+            return Err(LinkError::Overlong {
+                field,
+                max,
+                got: len,
+            });
+        }
+        let bytes = self.take(len)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn finish(&self) -> Result<(), LinkError> {
+        if self.at == self.data.len() {
+            Ok(())
+        } else {
+            Err(LinkError::Trailing {
+                msg: self.msg,
+                parsed: self.at,
+                got: self.data.len(),
+            })
+        }
+    }
 }
 
 /// 解一帧 payload（不含帧头、长度与校验）。
@@ -220,6 +476,7 @@ pub fn decode(payload: &[u8]) -> Result<UpMsg, LinkError> {
                 locked: flags & FLAG_LOCKED != 0,
                 playing: flags & FLAG_PLAYING != 0,
                 rds_valid: flags & FLAG_RDS != 0,
+                muted: flags & FLAG_MUTED != 0,
             }))
         }
         UP_NAME => Ok(UpMsg::StationName(text(payload, 1))),
@@ -251,11 +508,12 @@ pub fn decode(payload: &[u8]) -> Result<UpMsg, LinkError> {
                 other => return Err(LinkError::BadField("LIST_SYNC.phase", other)),
             };
             let mask = payload[2];
-            Ok(UpMsg::ListSync {
-                begin,
-                stations: mask & SYNC_STATIONS != 0,
-                presets: mask & SYNC_PRESETS != 0,
-            })
+            // 一次同步只允许一个已知列表位：多 bit 会让"哪个 END 对应哪次 BEGIN"
+            // 变得含糊，也容易误清空别的列表。
+            if mask == 0 || mask & !SYNC_KNOWN_MASK != 0 || mask.count_ones() != 1 {
+                return Err(LinkError::BadField("LIST_SYNC.mask", mask));
+            }
+            Ok(UpMsg::ListSync { begin, mask })
         }
         UP_ACK => {
             need(payload, msg, 4)?;
@@ -266,6 +524,100 @@ pub fn decode(payload: &[u8]) -> Result<UpMsg, LinkError> {
             })
         }
         UP_INFO => Ok(UpMsg::ModuleInfo(text(payload, 1))),
+        UP_SOURCE => {
+            need(payload, msg, 2)?;
+            let source = payload[1];
+            if source > SRC_NAVIGATION {
+                return Err(LinkError::BadField("SOURCE.source", source));
+            }
+            Ok(UpMsg::Source { source })
+        }
+        UP_PLAYER => {
+            let mut c = Cursor::new(&payload[1..], msg);
+            let section_code = c.u8()?;
+            let section = MediaSection::from_wire(section_code)
+                .ok_or(LinkError::BadField("PLAYER.section", section_code))?;
+            let index = c.be16()?;
+            let position_ms = c.be32()?;
+            let duration_ms = c.be32()?;
+            let flags = c.u8()?;
+            let repeat = c.u8()?;
+            c.finish()?;
+            if repeat > REPEAT_ONE {
+                return Err(LinkError::BadField("PLAYER.repeat", repeat));
+            }
+            Ok(UpMsg::Player {
+                section,
+                index,
+                position_ms,
+                duration_ms,
+                playing: flags & PLAYER_PLAYING != 0,
+                shuffle: flags & PLAYER_SHUFFLE != 0,
+                repeat,
+            })
+        }
+        UP_TRACK => {
+            let mut c = Cursor::new(&payload[1..], msg);
+            let section_code = c.u8()?;
+            let section = MediaSection::from_wire(section_code)
+                .ok_or(LinkError::BadField("TRACK.section", section_code))?;
+            let index = c.be16()?;
+            let duration_ms = c.be32()?;
+            let title = c.text("TRACK.title", MAX_TRACK_TITLE)?;
+            let artist = c.text("TRACK.artist", MAX_TRACK_ARTIST)?;
+            let album = c.text("TRACK.album", MAX_TRACK_ALBUM)?;
+            c.finish()?;
+            Ok(UpMsg::Track {
+                section,
+                index,
+                duration_ms,
+                title,
+                artist,
+                album,
+            })
+        }
+        UP_BT_DEVICE => {
+            let mut c = Cursor::new(&payload[1..], msg);
+            let device_id = c.u8()?;
+            let kind_code = c.u8()?;
+            let kind = BtKind::from_wire(kind_code)
+                .ok_or(LinkError::BadField("BT_DEVICE.kind", kind_code))?;
+            let name = c.text("BT_DEVICE.name", MAX_BT_NAME)?;
+            c.finish()?;
+            Ok(UpMsg::BtDevice {
+                device_id,
+                kind,
+                name,
+            })
+        }
+        UP_BT_STATE => {
+            let mut c = Cursor::new(&payload[1..], msg);
+            let connected = match c.u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(LinkError::BadField("BT_STATE.connected", other)),
+            };
+            let device_id = c.u8()?;
+            c.finish()?;
+            Ok(UpMsg::BtState {
+                connected,
+                device_id,
+            })
+        }
+        UP_AUX => {
+            let mut c = Cursor::new(&payload[1..], msg);
+            let gain = c.u8()?;
+            let level = c.u8()?;
+            c.finish()?;
+            Ok(UpMsg::Aux { gain, level })
+        }
+        UP_CAPS => {
+            let mut c = Cursor::new(&payload[1..], msg);
+            let proto = c.u8()?;
+            let present = c.u8()?;
+            c.finish()?;
+            Ok(UpMsg::Caps { proto, present })
+        }
         other => Err(LinkError::UnknownMsg(other)),
     }
 }
@@ -282,13 +634,27 @@ pub enum DownCmd {
     SetBand { band: u8 },
     TuneStep { forward: bool },
     SetFreq { band: u8, freq: f64 },
+    /// 收音机搜台（0x84），不是媒体下一曲。
     Seek { forward: bool },
     SelectPreset { slot: u8 },
-    /// 主机是音量的权威，这里只是镜像给模块；模块回 ACK 即可，不需要上报音量。
+    /// 音量真值在模块：这里只请求，模块用 STATUS 回报最终值。
     SetVolume { value: u8 },
     SetMute { muted: bool },
     QueryStatus,
+    /// 保留给手工/调试；主机连接与恢复统一用 QueryAll。
+    #[allow(dead_code)]
     QueryList,
+    SetSource { source: u8 },
+    PlayPause { section: MediaSection },
+    Next { section: MediaSection },
+    Prev { section: MediaSection },
+    SeekMedia { section: MediaSection, position_ms: u32 },
+    SelectTrack { section: MediaSection, index: u16 },
+    ToggleShuffle { section: MediaSection },
+    CycleRepeat { section: MediaSection },
+    ConnectDevice { device_id: u8 },
+    SetAuxGain { gain: u8 },
+    QueryAll,
 }
 
 impl DownCmd {
@@ -303,6 +669,17 @@ impl DownCmd {
             DownCmd::SetMute { .. } => DOWN_SET_MUTE,
             DownCmd::QueryStatus => DOWN_QUERY_STATUS,
             DownCmd::QueryList => DOWN_QUERY_LIST,
+            DownCmd::SetSource { .. } => DOWN_SET_SOURCE,
+            DownCmd::PlayPause { .. } => DOWN_PLAY_PAUSE,
+            DownCmd::Next { .. } => DOWN_NEXT,
+            DownCmd::Prev { .. } => DOWN_PREV,
+            DownCmd::SeekMedia { .. } => DOWN_SEEK_MEDIA,
+            DownCmd::SelectTrack { .. } => DOWN_SELECT_TRACK,
+            DownCmd::ToggleShuffle { .. } => DOWN_TOGGLE_SHUFFLE,
+            DownCmd::CycleRepeat { .. } => DOWN_CYCLE_REPEAT,
+            DownCmd::ConnectDevice { .. } => DOWN_CONNECT_DEVICE,
+            DownCmd::SetAuxGain { .. } => DOWN_SET_AUX_GAIN,
+            DownCmd::QueryAll => DOWN_QUERY_ALL,
         }
     }
 
@@ -322,6 +699,26 @@ impl DownCmd {
             DownCmd::SetMute { muted } => out.push(muted as u8),
             DownCmd::QueryStatus => {}
             DownCmd::QueryList => out.push(SYNC_STATIONS | SYNC_PRESETS),
+            DownCmd::SetSource { source } => out.push(source),
+            DownCmd::PlayPause { section } => out.push(section.to_wire()),
+            DownCmd::Next { section } => out.push(section.to_wire()),
+            DownCmd::Prev { section } => out.push(section.to_wire()),
+            DownCmd::SeekMedia {
+                section,
+                position_ms,
+            } => {
+                out.push(section.to_wire());
+                out.extend_from_slice(&position_ms.to_be_bytes());
+            }
+            DownCmd::SelectTrack { section, index } => {
+                out.push(section.to_wire());
+                out.extend_from_slice(&index.to_be_bytes());
+            }
+            DownCmd::ToggleShuffle { section } => out.push(section.to_wire()),
+            DownCmd::CycleRepeat { section } => out.push(section.to_wire()),
+            DownCmd::ConnectDevice { device_id } => out.push(device_id),
+            DownCmd::SetAuxGain { gain } => out.push(gain),
+            DownCmd::QueryAll => {}
         }
         out
     }
@@ -345,6 +742,17 @@ impl DownCmd {
             DownCmd::SetMute { .. } => "SET_MUTE",
             DownCmd::QueryStatus => "QUERY_STATUS",
             DownCmd::QueryList => "QUERY_LIST",
+            DownCmd::SetSource { .. } => "SET_SOURCE",
+            DownCmd::PlayPause { .. } => "PLAY_PAUSE",
+            DownCmd::Next { .. } => "NEXT",
+            DownCmd::Prev { .. } => "PREV",
+            DownCmd::SeekMedia { .. } => "SEEK",
+            DownCmd::SelectTrack { .. } => "SELECT_TRACK",
+            DownCmd::ToggleShuffle { .. } => "TOGGLE_SHUFFLE",
+            DownCmd::CycleRepeat { .. } => "CYCLE_REPEAT",
+            DownCmd::ConnectDevice { .. } => "CONNECT_DEVICE",
+            DownCmd::SetAuxGain { .. } => "SET_AUX_GAIN",
+            DownCmd::QueryAll => "QUERY_ALL",
         }
     }
 }
@@ -362,6 +770,17 @@ pub fn down_cmd_name(code: u8) -> &'static str {
         DOWN_SET_MUTE => "SET_MUTE",
         DOWN_QUERY_STATUS => "QUERY_STATUS",
         DOWN_QUERY_LIST => "QUERY_LIST",
+        DOWN_SET_SOURCE => "SET_SOURCE",
+        DOWN_PLAY_PAUSE => "PLAY_PAUSE",
+        DOWN_NEXT => "NEXT",
+        DOWN_PREV => "PREV",
+        DOWN_SEEK_MEDIA => "SEEK",
+        DOWN_SELECT_TRACK => "SELECT_TRACK",
+        DOWN_TOGGLE_SHUFFLE => "TOGGLE_SHUFFLE",
+        DOWN_CYCLE_REPEAT => "CYCLE_REPEAT",
+        DOWN_CONNECT_DEVICE => "CONNECT_DEVICE",
+        DOWN_SET_AUX_GAIN => "SET_AUX_GAIN",
+        DOWN_QUERY_ALL => "QUERY_ALL",
         _ => "UNKNOWN",
     }
 }
@@ -670,5 +1089,285 @@ mod tests {
     fn oversized_payload_is_refused() {
         let big = vec![UP_RTEXT; MAX_PAYLOAD + 1];
         assert_eq!(encode(&big), Err(LinkError::TooLong(MAX_PAYLOAD + 1)));
+    }
+
+    #[test]
+    fn source_and_player_decode() {
+        assert_eq!(
+            decode(&[UP_SOURCE, SRC_NAVIGATION]).unwrap(),
+            UpMsg::Source {
+                source: SRC_NAVIGATION
+            }
+        );
+
+        let payload = [
+            UP_PLAYER,
+            SRC_USB,
+            0x00,
+            0x03, // index 3
+            0x00,
+            0x00,
+            0x04,
+            0xD2, // position 1234
+            0x00,
+            0x03,
+            0x92,
+            0x10, // duration 234000
+            PLAYER_PLAYING | PLAYER_SHUFFLE,
+            REPEAT_ALL,
+        ];
+        assert_eq!(
+            decode(&payload).unwrap(),
+            UpMsg::Player {
+                section: MediaSection::Usb,
+                index: 3,
+                position_ms: 1234,
+                duration_ms: 234_000,
+                playing: true,
+                shuffle: true,
+                repeat: REPEAT_ALL,
+            }
+        );
+    }
+
+    #[test]
+    fn player_rejects_invalid_section_and_repeat() {
+        let mut payload = vec![
+            UP_PLAYER, SRC_RADIO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, REPEAT_OFF,
+        ];
+        assert_eq!(
+            decode(&payload).unwrap_err(),
+            LinkError::BadField("PLAYER.section", SRC_RADIO)
+        );
+        payload[1] = SRC_USB;
+        payload[13] = REPEAT_ONE + 1;
+        assert_eq!(
+            decode(&payload).unwrap_err(),
+            LinkError::BadField("PLAYER.repeat", REPEAT_ONE + 1)
+        );
+    }
+
+    #[test]
+    fn track_decodes_length_prefixed_text() {
+        let title = "晴天".as_bytes();
+        let artist = "周杰伦".as_bytes();
+        let album = "叶惠美".as_bytes();
+        let mut payload = vec![UP_TRACK, SRC_IPOD, 0x00, 0x04, 0x00, 0x04, 0x1A, 0xC8];
+        payload.push(title.len() as u8);
+        payload.extend_from_slice(title);
+        payload.push(artist.len() as u8);
+        payload.extend_from_slice(artist);
+        payload.push(album.len() as u8);
+        payload.extend_from_slice(album);
+
+        assert_eq!(
+            decode(&payload).unwrap(),
+            UpMsg::Track {
+                section: MediaSection::Ipod,
+                index: 4,
+                duration_ms: 269_000,
+                title: "晴天".into(),
+                artist: "周杰伦".into(),
+                album: "叶惠美".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn track_rejects_overlong_text_and_trailing_bytes() {
+        let mut payload = vec![UP_TRACK, SRC_USB, 0, 0, 0, 0, 0, 0];
+        payload.push((MAX_TRACK_TITLE + 1) as u8);
+        payload.extend(std::iter::repeat(b'x').take(MAX_TRACK_TITLE + 1));
+        payload.push(0);
+        payload.push(0);
+        assert_eq!(
+            decode(&payload).unwrap_err(),
+            LinkError::Overlong {
+                field: "TRACK.title",
+                max: MAX_TRACK_TITLE,
+                got: MAX_TRACK_TITLE + 1,
+            }
+        );
+
+        let mut ok = vec![UP_TRACK, SRC_USB, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0];
+        assert!(decode(&ok).is_ok());
+        ok.push(0xFF);
+        assert_eq!(
+            decode(&ok).unwrap_err(),
+            LinkError::Trailing {
+                msg: UP_TRACK,
+                parsed: 11,
+                got: 12,
+            }
+        );
+    }
+
+    #[test]
+    fn bluetooth_messages_decode() {
+        let mut dev = vec![UP_BT_DEVICE, 2, BT_KIND_SPEAKER, 9];
+        dev.extend_from_slice(b"SoundCore");
+        assert_eq!(
+            decode(&dev).unwrap(),
+            UpMsg::BtDevice {
+                device_id: 2,
+                kind: BtKind::Speaker,
+                name: "SoundCore".into(),
+            }
+        );
+        assert_eq!(
+            decode(&[UP_BT_STATE, 1, 2]).unwrap(),
+            UpMsg::BtState {
+                connected: true,
+                device_id: 2,
+            }
+        );
+        assert_eq!(
+            decode(&[UP_BT_STATE, 2, 2]).unwrap_err(),
+            LinkError::BadField("BT_STATE.connected", 2)
+        );
+    }
+
+    #[test]
+    fn aux_and_caps_decode() {
+        assert_eq!(
+            decode(&[UP_AUX, 55, 62]).unwrap(),
+            UpMsg::Aux {
+                gain: 55,
+                level: 62,
+            }
+        );
+        assert_eq!(
+            decode(&[UP_CAPS, PROTO_VERSION, PRESENT_RADIO | PRESENT_USB]).unwrap(),
+            UpMsg::Caps {
+                proto: PROTO_VERSION,
+                present: PRESENT_RADIO | PRESENT_USB,
+            }
+        );
+        assert_eq!(
+            decode(&[UP_AUX, 1]),
+            Err(LinkError::Truncated {
+                msg: UP_AUX,
+                need: 2,
+                got: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn list_sync_mask_must_be_single_known_bit() {
+        for mask in [0, 0x40, SYNC_STATIONS | SYNC_PRESETS] {
+            assert_eq!(
+                decode(&[UP_LIST_SYNC, SYNC_BEGIN, mask]).unwrap_err(),
+                LinkError::BadField("LIST_SYNC.mask", mask)
+            );
+        }
+        assert_eq!(
+            decode(&[UP_LIST_SYNC, SYNC_BEGIN, SYNC_USB_TRACKS]).unwrap(),
+            UpMsg::ListSync {
+                begin: true,
+                mask: SYNC_USB_TRACKS,
+            }
+        );
+        assert_eq!(
+            decode(&[UP_LIST_SYNC, 0x02, SYNC_USB_TRACKS]).unwrap_err(),
+            LinkError::BadField("LIST_SYNC.phase", 0x02)
+        );
+    }
+
+    #[test]
+    fn media_command_frames_match_the_documented_bytes() {
+        assert_eq!(
+            DownCmd::SetSource {
+                source: SRC_NAVIGATION
+            }
+            .frame(0)
+            .unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_SET_SOURCE, 0x00, SRC_NAVIGATION, 0x9A]
+        );
+        assert_eq!(
+            DownCmd::PlayPause {
+                section: MediaSection::Usb
+            }
+            .frame(1)
+            .unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_PLAY_PAUSE, 0x01, SRC_USB, 0x98]
+        );
+        assert_eq!(
+            DownCmd::Next {
+                section: MediaSection::Bluetooth
+            }
+            .frame(2)
+            .unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_NEXT, 0x02, SRC_BLUETOOTH, 0x9B]
+        );
+        assert_eq!(
+            DownCmd::Prev {
+                section: MediaSection::Ipod
+            }
+            .frame(3)
+            .unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_PREV, 0x03, SRC_IPOD, 0x9E]
+        );
+        assert_eq!(
+            DownCmd::SeekMedia {
+                section: MediaSection::Usb,
+                position_ms: 60_000,
+            }
+            .frame(4)
+            .unwrap(),
+            vec![SOH, SOL, 0x07, DOWN_SEEK_MEDIA, 0x04, SRC_USB, 0x00, 0x00, 0xEA, 0x60, 0xEC]
+        );
+        assert_eq!(
+            DownCmd::SelectTrack {
+                section: MediaSection::Ipod,
+                index: 5,
+            }
+            .frame(5)
+            .unwrap(),
+            vec![SOH, SOL, 0x05, DOWN_SELECT_TRACK, 0x05, SRC_IPOD, 0x00, 0x05, 0xA9]
+        );
+        assert_eq!(
+            DownCmd::ToggleShuffle {
+                section: MediaSection::Usb
+            }
+            .frame(6)
+            .unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_TOGGLE_SHUFFLE, 0x06, SRC_USB, 0xA2]
+        );
+        assert_eq!(
+            DownCmd::CycleRepeat {
+                section: MediaSection::Usb
+            }
+            .frame(7)
+            .unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_CYCLE_REPEAT, 0x07, SRC_USB, 0xA4]
+        );
+        assert_eq!(
+            DownCmd::ConnectDevice { device_id: 2 }.frame(8).unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_CONNECT_DEVICE, 0x08, 0x02, 0xA7]
+        );
+        assert_eq!(
+            DownCmd::SetAuxGain { gain: 80 }.frame(9).unwrap(),
+            vec![SOH, SOL, 0x03, DOWN_SET_AUX_GAIN, 0x09, 0x50, 0xF7]
+        );
+        assert_eq!(
+            DownCmd::QueryAll.frame(10).unwrap(),
+            vec![SOH, SOL, 0x02, DOWN_QUERY_ALL, 0x0A, 0xA8]
+        );
+    }
+
+    #[test]
+    fn new_down_command_names_are_known() {
+        assert_eq!(down_cmd_name(DOWN_SET_SOURCE), "SET_SOURCE");
+        assert_eq!(down_cmd_name(DOWN_PLAY_PAUSE), "PLAY_PAUSE");
+        assert_eq!(down_cmd_name(DOWN_NEXT), "NEXT");
+        assert_eq!(down_cmd_name(DOWN_PREV), "PREV");
+        assert_eq!(down_cmd_name(DOWN_SEEK_MEDIA), "SEEK");
+        assert_eq!(down_cmd_name(DOWN_SELECT_TRACK), "SELECT_TRACK");
+        assert_eq!(down_cmd_name(DOWN_TOGGLE_SHUFFLE), "TOGGLE_SHUFFLE");
+        assert_eq!(down_cmd_name(DOWN_CYCLE_REPEAT), "CYCLE_REPEAT");
+        assert_eq!(down_cmd_name(DOWN_CONNECT_DEVICE), "CONNECT_DEVICE");
+        assert_eq!(down_cmd_name(DOWN_SET_AUX_GAIN), "SET_AUX_GAIN");
+        assert_eq!(down_cmd_name(DOWN_QUERY_ALL), "QUERY_ALL");
     }
 }

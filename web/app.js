@@ -41,6 +41,14 @@ const S = {
   volSentAt: 0,
 };
 
+const PRESENT_BITS = { radio: 1, usb: 2, bluetooth: 4, ipod: 8, aux: 16, navigation: 32 };
+const hasSource = (st, key) => ((st.device?.present || 0) & (PRESENT_BITS[key] || 0)) !== 0;
+
+function volumeReady() {
+  const device = S.latest?.state?.device;
+  return !!(device?.online && device?.volume_reported);
+}
+
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function fmt(ms) {
@@ -114,12 +122,16 @@ function currentPlayer(st) {
 
 function render(msg) {
   const st = msg.state;
+  const device = st.device || {};
+  const online = !!device.online;
+  const sourceReported = !!device.source_reported;
+  const ready = volumeReady();
 
   $('clients').textContent = `在线 ${msg.clients}`;
 
-  // 音源轨
+  // 音源轨：模块还没上报 source 时不高亮任何一项
   document.querySelectorAll('.src').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.source === st.source);
+    btn.classList.toggle('active', sourceReported && btn.dataset.source === st.source);
   });
 
   // 正在播放
@@ -131,19 +143,26 @@ function render(msg) {
   $('artGlyph').innerHTML = ICONS[st.source] || ICONS.usb;
   $('artBadge').textContent = `${st.source_label}`;
 
-  // 播放键：收音机 / AUX 不支持暂停，按钮变暗但仍可点击（服务端会返回说明）
+  // 播放键：导航是本地应用，模块离线也能用；其余音源离线时禁用。
   const isNav = st.source === 'navigation';
   const nav = st.navigation;
+  const player = currentPlayer(st);
+  const mediaReady = online || isNav;
   // 导航源整块舞台交给地图：封面、曲目信息、进度条、transport 一并收起
   $('stage').classList.toggle('nav-mode', isNav);
   $('playIcon').innerHTML = now.playing ? PAUSE_PATH : PLAY_PATH;
   $('playBtn').classList.toggle('dim', !now.seekable && !isNav);
-  $('playBtn').title = isNav
-    ? (nav.arrived ? '重新开始导航' : nav.navigating ? '暂停导航' : '继续导航')
-    : now.seekable ? '播放 / 暂停' : `${st.source_label} 不支持暂停`;
+  $('playBtn').disabled = !mediaReady;
+  $('playBtn').title = !online && !isNav
+    ? '音频模块未连接'
+    : isNav
+      ? (nav.arrived ? '重新开始导航' : nav.navigating ? '暂停导航' : '继续导航')
+      : now.seekable ? '播放 / 暂停' : `${st.source_label} 不支持暂停`;
   const noTrack = st.source === 'aux';
   $('prevBtn').classList.toggle('dim', noTrack);
   $('nextBtn').classList.toggle('dim', noTrack);
+  $('prevBtn').disabled = !mediaReady;
+  $('nextBtn').disabled = !mediaReady;
   $('prevBtn').title = isNav ? '上一个目的地' : '上一曲';
   $('nextBtn').title = isNav ? '下一个目的地' : '下一曲';
 
@@ -153,19 +172,24 @@ function render(msg) {
   $('tRev').textContent = `#${msg.revision}`;
 
   // 随机 / 循环
-  const player = currentPlayer(st);
   $('shuffleBtn').classList.toggle('on', !!player?.shuffle);
+  $('shuffleBtn').disabled = !player || !online;
   const repeat = player?.repeat ?? 'off';
   const repeatBtn = $('repeatBtn');
   repeatBtn.dataset.repeat = repeat;
   repeatBtn.classList.toggle('on', repeat !== 'off');
-  repeatBtn.disabled = !player;
+  repeatBtn.disabled = !player || !online;
   repeatBtn.title = player ? `播放模式：${player.repeat_label}` : '当前音源不支持';
 
-  // 音量
+  // 音量：模块没上报前没有合法数字，显示未连接并禁用
   if (!S.dragVol) $('volume').value = String(st.volume);
-  $('volVal').textContent = st.muted ? '静音' : String(st.volume);
-  $('muteBtn').classList.toggle('on', st.muted);
+  $('volVal').textContent = ready ? (st.muted ? '静音' : String(st.volume)) : '未连接';
+  $('muteBtn').classList.toggle('on', !!st.muted);
+  $('muteBtn').disabled = !ready;
+  $('volume').disabled = !ready;
+  document.querySelectorAll('[data-action="volume_step"]').forEach((btn) => {
+    btn.disabled = !ready;
+  });
 
   // 服务端提示
   if (st.notice !== S.lastNotice) {
@@ -183,19 +207,22 @@ function render(msg) {
 /* ----------------------------------------------------------- 右侧面板 */
 
 function panelKey(st) {
+  const d = st.device || {};
+  const playerKey = (p) =>
+    [p.index, p.playing, p.shuffle, p.repeat, p.reported, p.loading, p.list_gen, p.count].join(':');
   return [
-    st.source,
-    st.radio.band, st.radio.freq,
-    // 电台列表/预设现在由模块经串口上报：条数、内容、链路状态都得进指纹。
-    // 只算条数不够 —— 模块重扫后同样数量的电台换了台名，面板不会重建，
-    // 界面上就一直是旧台名。列表最多二十来条，拼一下的开销可以忽略。
-    st.radio.online, st.radio.loading,
-    st.radio.stations.map((s) => `${s.freq}:${s.name}`).join(','),
-    st.radio.presets.map((p) => `${p.slot}:${p.freq}:${p.label}`).join(','),
-    st.radio.presets.map((p) => (p.active ? 1 : 0)).join(''),
-    st.usb.index, st.usb.tracks.length, st.usb.shuffle, st.usb.repeat,
-    st.ipod.index, st.ipod.tracks.length, st.ipod.shuffle, st.ipod.repeat,
-    st.bt.connected, st.bt.device, st.bt.index, st.bt.tracks.length, st.bt.shuffle, st.bt.repeat,
+    st.source, d.online, d.source_reported, d.present,
+    st.radio.band, st.radio.freq, st.radio.online, st.radio.loading,
+    // 列表内容会变但条数可能不变，用模块侧递增的 gen 当指纹；
+    // 不要把 position_ms / aux.level / signal 放进来，否则 4Hz 重建面板。
+    st.radio.stations_gen, st.radio.presets_gen,
+    playerKey(st.usb), playerKey(st.ipod),
+    st.bt.connected, st.bt.device_id, st.bt.state_reported,
+    st.bt.devices_reported, st.bt.devices_gen, st.bt.devices_loading,
+    playerKey(st.bt),
+    // aux.level 和 aux.gain 由 renderPanel 逐帧补丁，不能进 key，
+    // 否则拖动增益滑杆时面板会被重建、焦点丢失。
+    st.aux.reported, st.aux.present,
     // 目的地变了要整块重建面板：各目的地的指引条数和文案都不同，逐条打补丁容易漏。
     // 地图已经移到中央舞台，重建右侧面板不会再冲掉 canvas 位图。
     st.navigation.destination,
@@ -238,8 +265,8 @@ function renderPanel(st) {
 function panelHtml(st) {
   switch (st.source) {
     case 'radio': return radioPanel(st);
-    case 'usb': return mediaPanel(st, 'USB 媒体库', st.usb, 0);
-    case 'ipod': return mediaPanel(st, 'iPod 曲库', st.ipod, 0);
+    case 'usb': return mediaPanel(st, 'USB 媒体库', st.usb);
+    case 'ipod': return mediaPanel(st, 'iPod 曲库', st.ipod);
     case 'bluetooth': return btPanel(st);
     case 'aux': return auxPanel(st);
     case 'navigation': return navPanel(st);
@@ -269,7 +296,7 @@ function radioPanel(st) {
     </button>`).join('')
     : `<div class="empty">${r.online
         ? (r.loading ? '正在接收模块电台列表…' : '模块尚未上报电台列表<br />可点搜台让模块重新扫描')
-        : '收音模块未连接<br />串口数据不可用'}</div>`;
+        : '音频模块未连接<br />串口数据不可用'}</div>`;
 
   const link = `<span class="chip ${r.online ? 'on' : ''}" title="${esc(r.port || '未启用串口')}${r.module ? ' · ' + esc(r.module) : ''}">${
     r.online ? '模块在线' : '模块未连接'}</span>`;
@@ -303,7 +330,22 @@ function radioPanel(st) {
     <div class="list">${stations}</div>`;
 }
 
-function mediaPanel(st, title, player, _unused) {
+function mediaPanel(st, title, player) {
+  const online = !!st.device?.online;
+  const present = hasSource(st, st.source);
+  const chip = !online ? '未连接' : !present ? '未接入' : `${player.count} 首`;
+  const head = `<div class="panel-head"><h2>${esc(title)}</h2><span class="chip">${chip}</span></div>`;
+
+  if (!online) return `${head}<div class="empty">音频模块未连接<br />串口数据不可用</div>`;
+  if (!present) {
+    return `${head}<div class="empty">${st.source === 'usb' ? 'U 盘未插入' : 'iPod 未接入'}<br />接入后由模块上报曲库</div>`;
+  }
+  if (player.loading) return `${head}<div class="empty">正在同步曲库…<br />模块正在传输曲目列表</div>`;
+  if (!player.tracks.length) {
+    return `${head}<div class="empty">${player.reported ? '曲库为空' : '等待模块上报播放状态'}<br />${
+      player.reported ? '模块已上报但没有曲目' : '音频模块在线'}</div>`;
+  }
+
   const rows = player.tracks.map((t, i) => `
     <button class="row ${i === player.index ? 'active' : ''}" data-action="select_track" data-index="${i}">
       <span class="idx">${String(i + 1).padStart(2, '0')}</span>
@@ -313,11 +355,7 @@ function mediaPanel(st, title, player, _unused) {
         : `<span class="dur">${esc(t.duration_text)}</span>`}
     </button>`).join('');
 
-  return `
-    <div class="panel-head">
-      <h2>${esc(title)}</h2>
-      <span class="chip">${player.count} 首</span>
-    </div>
+  return `${head}
     <div class="flags">
       <span class="flag ${player.shuffle ? 'on' : ''}">${player.shuffle ? '随机播放' : '顺序播放'}</span>
       <span class="flag ${player.repeat !== 'off' ? 'on' : ''}">${esc(player.repeat_label)}</span>
@@ -327,27 +365,47 @@ function mediaPanel(st, title, player, _unused) {
 
 function btPanel(st) {
   const bt = st.bt;
-  const devices = bt.devices.map((d, i) => `
-    <button class="row ${d.connected ? 'active' : ''}" data-action="connect_device" data-index="${i}">
+  const online = !!st.device?.online;
+  const chip = !online
+    ? '未连接'
+    : !bt.state_reported
+      ? '等待上报'
+      : bt.connected ? '已连接' : '未连接';
+  const head = `<div class="panel-head"><h2>蓝牙音乐</h2><span class="chip">${chip}</span></div>`;
+  if (!online) return `${head}<div class="empty">音频模块未连接<br />串口数据不可用</div>`;
+
+  let devices;
+  if (bt.devices_loading) devices = '<div class="empty">正在同步设备列表…</div>';
+  else if (!bt.devices_reported) devices = '<div class="empty">等待模块上报设备列表</div>';
+  else if (!bt.devices.length) devices = '<div class="empty">没有可用蓝牙设备</div>';
+  else {
+    devices = bt.devices.map((d) => `
+    <button class="row ${d.connected ? 'active' : ''}" data-action="connect_device" data-id="${d.id}">
       <span class="idx">${d.kind === 'speaker' ? 'SPK' : 'PHN'}</span>
       <span class="tt"><b>${esc(d.name)}</b><small>${d.connected ? '已连接' : '点击连接'}</small></span>
       <span class="dot ${d.connected ? 'on' : ''}" style="color:${d.connected ? 'var(--accent)' : 'var(--text-faint)'}">${d.connected ? '●' : '○'}</span>
     </button>`).join('');
+  }
 
-  const tracks = bt.connected ? bt.tracks.map((t, i) => `
+  let tracks;
+  if (!bt.connected) {
+    tracks = '<div class="empty">尚未连接手机<br />选择上方设备完成配对</div>';
+  } else if (bt.loading) {
+    tracks = '<div class="empty">正在同步曲库…</div>';
+  } else if (!bt.tracks.length) {
+    tracks = `<div class="empty">${bt.reported ? '手机媒体库为空' : '等待模块上报播放状态'}</div>`;
+  } else {
+    tracks = `<div class="list">${bt.tracks.map((t, i) => `
     <button class="row ${i === bt.index ? 'active' : ''}" data-action="select_track" data-index="${i}">
       <span class="idx">${String(i + 1).padStart(2, '0')}</span>
       <span class="tt"><b>${esc(t.title)}</b><small>${esc(t.artist)} · ${esc(t.album)}</small></span>
       ${i === bt.index && bt.playing
         ? '<span class="eq"><i></i><i></i><i></i></span>'
         : `<span class="dur">${esc(t.duration_text)}</span>`}
-    </button>`).join('') : '';
+    </button>`).join('')}</div>`;
+  }
 
-  return `
-    <div class="panel-head">
-      <h2>蓝牙音乐</h2>
-      <span class="chip">${bt.connected ? '已连接' : '未连接'}</span>
-    </div>
+  return `${head}
     <h3 style="margin-top:0">可用设备</h3>
     <div class="list devices">${devices}</div>
     <div class="flags">
@@ -355,28 +413,31 @@ function btPanel(st) {
       <span class="flag ${bt.repeat !== 'off' ? 'on' : ''}">${esc(bt.repeat_label)}</span>
     </div>
     <h3>手机媒体库</h3>
-    ${bt.connected
-      ? `<div class="list">${tracks}</div>`
-      : '<div class="empty">尚未连接手机<br />选择上方设备完成配对</div>'}`;
+    ${tracks}`;
 }
 
 function auxPanel(st) {
+  const online = !!st.device?.online;
+  const aux = st.aux;
+  const chip = !online ? '未连接' : !aux.reported ? '等待上报' : aux.present ? '模拟线路' : '未接入';
+  const head = `<div class="panel-head"><h2>AUX 输入</h2><span class="chip">${chip}</span></div>`;
+
+  if (!online) return `${head}<div class="empty">音频模块未连接<br />串口数据不可用</div>`;
+  if (!aux.reported) return `${head}<div class="empty">等待模块上报 AUX 状态</div>`;
+  if (!aux.present) return `${head}<div class="empty">AUX 未接入<br />请检查 3.5mm 线路</div>`;
+
   const segments = Array.from({ length: 20 }, () => '<i></i>').join('');
-  return `
-    <div class="panel-head">
-      <h2>AUX 输入</h2>
-      <span class="chip">模拟线路</span>
-    </div>
+  return `${head}
     <div class="auxcard">
       <div class="field">
-        <div class="field-head"><span>输入电平</span><b id="auxLevel">${st.aux.level}%</b></div>
+        <div class="field-head"><span>输入电平</span><b id="auxLevel">${aux.level}%</b></div>
         <div class="meter" data-meter>${segments}</div>
-        <small class="field-note">电平由服务端按增益与信号抖动实时生成</small>
+        <small class="field-note">电平由模块按增益与信号抖动实时上报</small>
       </div>
       <label class="slider-row">
         <span>输入增益</span>
-        <input type="range" id="auxGain" min="0" max="100" step="1" value="${st.aux.gain}" data-role="auxgain" />
-        <b id="auxGainVal">${st.aux.gain}%</b>
+        <input type="range" id="auxGain" min="0" max="100" step="1" value="${aux.gain}" data-role="auxgain" />
+        <b id="auxGainVal">${aux.gain}%</b>
       </label>
       <div class="field-grid">
         <div><small>输入接口</small><b>3.5mm 立体声</b></div>
@@ -723,7 +784,7 @@ const COMMANDS = {
   select_preset: (d) => ({ command: 'select_preset', slot: Number(d.slot) }),
   select_station: (d) => ({ command: 'select_station', band: d.band, freq: Number(d.freq) }),
   select_track: (d) => ({ command: 'select_track', index: Number(d.index) }),
-  connect_device: (d) => ({ command: 'connect_device', index: Number(d.index) }),
+  connect_device: (d) => ({ command: 'connect_device', device_id: Number(d.id) }),
   select_destination: (d) => ({ command: 'select_destination', index: Number(d.index) }),
   nav_zoom: (d) => ({ command: 'nav_zoom', delta: Number(d.delta) }),
 };
@@ -739,6 +800,7 @@ document.addEventListener('click', (event) => {
 $('panel').addEventListener('input', (event) => {
   const input = event.target;
   if (input.dataset.role !== 'auxgain') return;
+  if (!S.latest?.state?.device?.online) return;
   const value = Number(input.value);
   const label = $('auxGainVal');
   if (label) label.textContent = `${value}%`;
@@ -747,8 +809,12 @@ $('panel').addEventListener('input', (event) => {
 
 /* 音量滑杆：拖动期间不让服务端快照覆盖本地值 */
 const volume = $('volume');
-volume.addEventListener('pointerdown', () => { S.dragVol = true; });
+volume.addEventListener('pointerdown', () => {
+  if (!volumeReady()) return;
+  S.dragVol = true;
+});
 volume.addEventListener('input', () => {
+  if (!volumeReady()) return;
   S.dragVol = true;
   const value = Number(volume.value);
   $('volVal').textContent = String(value);
@@ -759,7 +825,9 @@ volume.addEventListener('input', () => {
   }
 });
 const releaseVolume = () => {
+  if (!S.dragVol) return;
   S.dragVol = false;
+  if (!volumeReady()) return;
   send({ command: 'set_volume', value: Number(volume.value) });
 };
 volume.addEventListener('change', releaseVolume);
@@ -805,12 +873,30 @@ track.addEventListener('pointerup', (event) => {
 /* 键盘控制 */
 document.addEventListener('keydown', (event) => {
   if (event.target instanceof HTMLInputElement) return;
+  const st = S.latest?.state;
+  const device = st?.device;
+  const online = !!device?.online;
+  const isNav = st?.source === 'navigation';
+  const ready = !!(device?.online && device?.volume_reported);
   switch (event.key) {
-    case ' ': event.preventDefault(); send({ command: 'play_pause' }); break;
-    case 'ArrowRight': send({ command: 'next' }); break;
-    case 'ArrowLeft': send({ command: 'prev' }); break;
-    case 'ArrowUp': event.preventDefault(); send({ command: 'volume_step', delta: 1 }); break;
-    case 'ArrowDown': event.preventDefault(); send({ command: 'volume_step', delta: -1 }); break;
+    case ' ':
+      event.preventDefault();
+      if (online || isNav) send({ command: 'play_pause' });
+      break;
+    case 'ArrowRight':
+      if (online || isNav) send({ command: 'next' });
+      break;
+    case 'ArrowLeft':
+      if (online || isNav) send({ command: 'prev' });
+      break;
+    case 'ArrowUp':
+      event.preventDefault();
+      if (ready) send({ command: 'volume_step', delta: 1 });
+      break;
+    case 'ArrowDown':
+      event.preventDefault();
+      if (ready) send({ command: 'volume_step', delta: -1 });
+      break;
     default: break;
   }
 });

@@ -1,4 +1,4 @@
-//! 收音机模块的串口线程。
+//! 音频模块的串口线程。
 //!
 //! `serialport` 在 Windows 上是阻塞式 API，所以单独开一条 OS 线程拥有端口：
 //! 每次 `read` 最多阻塞 [`READ_TIMEOUT`]，醒来后先把待发指令写干净，再解析收到的字节。
@@ -21,8 +21,9 @@ const READ_TIMEOUT: Duration = Duration::from_millis(200);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 /// 一次最多吞掉的字节数。
 const READ_CHUNK: usize = 512;
-/// 待下发指令队列深度。
-const CMD_QUEUE: usize = 64;
+/// 待下发指令队列深度。921600 下队列很少堆积，但重连 3 秒窗口仍可能积压，
+/// 256 足以容纳切源 + 连点调音量而不至于把控制命令挤掉。
+const CMD_QUEUE: usize = 256;
 
 /// 串口线程报给应用层的事件。
 #[derive(Debug)]

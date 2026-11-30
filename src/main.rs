@@ -1,9 +1,13 @@
 //! 车载娱乐系统 · 服务端
 //!
-//! 浏览器（车机屏幕）通过 WebSocket 发送 JSON 指令，服务端是唯一的状态权威：
-//! 收音机 / USB / 蓝牙音乐 / iPod / AUX / 导航（离线模拟的高德地图）六个音源
-//! 各自维护播放器、调谐器、曲库与导航路线，
-//! 以 `TICK_MS`（250ms）为周期推进播放进度并推送完整状态快照，客户端只做渲染。
+//! 浏览器（车机屏幕）通过 WebSocket 发送 JSON 指令，服务端把六个音源
+//! （收音机 / USB / 蓝牙音乐 / iPod / AUX / 导航）的状态以 `TICK_MS`（250ms）
+//! 为周期推送成完整快照，客户端只做渲染。
+//!
+//! **音频状态全部由串口音频模块上报**：音源、音量、静音、播放状态、曲库、蓝牙连接、
+//! AUX 增益/电平都以模块为准；主机只把按键编码成下行命令，界面等上报才变。
+//! 导航是本地应用：路线、目的地、指引、进度仍由主机维护，模块只负责把音频路由
+//! 切到 navigation。
 //!
 //! 指令（客户端 → 服务端，顶层 JSON 对象）：
 //!   {"command":"select_source","source":"usb"}
@@ -17,7 +21,7 @@
 //!   {"command":"select_station","band":"fm","freq":101.7}
 //!   {"command":"select_track","index":3}
 //!   {"command":"toggle_shuffle"} / {"command":"cycle_repeat"}
-//!   {"command":"connect_device","index":1}
+//!   {"command":"connect_device","device_id":1}
 //!   {"command":"set_aux_gain","value":70}
 //!   {"command":"select_destination","index":2}
 //!   {"command":"nav_zoom","delta":1}
@@ -25,20 +29,12 @@
 //! 状态（服务端 → 客户端）：
 //!   {"type":"state","revision":12,"clients":1,"uptime_ms":8421,"state":{...}}
 //!
-//! 启动参数：`--serial COM5 [--baud 115200] [--port 8899]`，或环境变量
-//! `SERIAL_PORT` / `SERIAL_BAUD` / `PORT`；`--no-serial` 仅供开发与 CI。
+//! 启动参数：`--serial COM5 [--baud 921600] [--port 8899]`，或环境变量
+//! `SERIAL_PORT` / `SERIAL_BAUD` / `PORT`；`--no-serial` 仅供开发与 CI：
+//! 音频源显示未连接，导航仍可本地演示。
 //!
-//! 收音机是唯一接了真实数据源的音源：波段、频率、台名、RDS、信号强度、电台列表、
-//! 预设、**音量**全部由收音模块经串口上报（帧格式与消息表见
-//! `docs/radio-serial-protocol.md`，编解码在 [`radio_link`]，收发线程在
-//! [`radio_serial`]），主机的收音机操作则编码成下行命令从同一串口发出。其余音源仍是内置演示数据。
-//!
-//! 因此收音机状态**不随指令立即改变**：指令只是下发，界面要等模块回报才动。
-//! 音量也走这条路（它跟着功放走），只有"问不到人"时才本机生效：没启用串口、
-//! 模块已判离线、命令队列满或串口线程退出 —— 音量条是全局控件，不能因为收音模块
-//! 掉线就整台机器调不了音量。静音是唯一的反例，它仍由主机决定（管六个音源）。
-//!
-//! 串口打不开时程序直接退出（没有模块就没有收音机），除非显式 `--no-serial`。
+//! 帧格式与消息表见 `docs/serial-protocol.md`，编解码在 [`radio_link`]，
+//! 收发线程在 [`radio_serial`]。端口打不开时程序直接退出，除非显式 `--no-serial`。
 
 mod radio_link;
 mod radio_serial;
@@ -60,7 +56,11 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
-use radio_link::{freq_from_wire, DownCmd, UpMsg, BAND_AM, BAND_FM};
+use radio_link::{
+    freq_from_wire, BtKind, DownCmd, MediaSection, UpMsg, BAND_AM, BAND_FM, SRC_AUX, SRC_BLUETOOTH,
+    SRC_IPOD, SRC_NAVIGATION, SRC_RADIO, SRC_USB, SYNC_BT_DEVICES, SYNC_BT_TRACKS,
+    SYNC_IPOD_TRACKS, SYNC_PRESETS, SYNC_STATIONS, SYNC_USB_TRACKS,
+};
 use radio_serial::LinkEvent;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -78,14 +78,14 @@ const NAV_AVG_KMH: f32 = 45.0;
 /// 地图缩放档位上限。
 const NAV_ZOOM_MAX: u8 = 4;
 
-/// 收音机串口链路判离线的静默时长：模块按 5Hz 周期上报 STATUS，2 秒收不到任何帧
+/// 音频模块串口链路判离线的静默时长：模块按 5Hz 周期上报状态，2 秒收不到任何帧
 /// 就认为链路断了（拔线、模块死机、对端程序退出）。
 const RADIO_LINK_STALE_MS: u64 = 2000;
 /// 静默达到 [`RADIO_LINK_STALE_MS`] 后的补探间隔（此刻仍视为在线）。
 ///
 /// 只在"端口没断、只是没帧进来"时发。否则一个"只应不答"的模块（收到查询才回 STATUS）
 /// 会被永久判离线：界面显示未连接，而串口其实好着 —— 这条是接了虚拟串口对
-/// 跑 `radio-sim.py --no-heartbeat` 才暴露出来的，单元测试和带心跳的模拟器都盖不住。
+/// 跑 `device-sim.py --no-heartbeat` 才暴露出来的，单元测试和带心跳的模拟器都盖不住。
 const RADIO_LINK_PROBE_MS: u64 = 1000;
 /// 连续几次探测都没人应答，才真的判离线。
 ///
@@ -99,6 +99,25 @@ const RADIO_LINK_RESUME_MS: u64 = 2000;
 const LINK_EVENTS_PER_TICK: usize = 512;
 /// 预设槽位范围，与 UI 的 P1..P6 一致。
 const PRESET_MAX: u8 = 6;
+/// 列表同步超过该时长仍未收到 END，就中止并清空暂存区。
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+/// 各列表的条目上限，防止异常模块把暂存区撑爆。
+const MAX_STATIONS: usize = 512;
+const MAX_PRESETS: usize = 64;
+const MAX_TRACKS: usize = 2048;
+const MAX_BT_DEVICES: usize = 32;
+
+fn list_name(mask: u8) -> &'static str {
+    match mask {
+        SYNC_STATIONS => "电台",
+        SYNC_PRESETS => "预设",
+        SYNC_USB_TRACKS => "USB 曲库",
+        SYNC_IPOD_TRACKS => "iPod 曲库",
+        SYNC_BT_TRACKS => "蓝牙曲库",
+        SYNC_BT_DEVICES => "蓝牙设备",
+        _ => "未知",
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 基础类型
@@ -124,6 +143,39 @@ impl Source {
             Source::Ipod => "iPod",
             Source::Aux => "AUX",
             Source::Navigation => "导航",
+        }
+    }
+
+    fn to_wire(self) -> u8 {
+        match self {
+            Source::Radio => SRC_RADIO,
+            Source::Usb => SRC_USB,
+            Source::Bluetooth => SRC_BLUETOOTH,
+            Source::Ipod => SRC_IPOD,
+            Source::Aux => SRC_AUX,
+            Source::Navigation => SRC_NAVIGATION,
+        }
+    }
+
+    fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            SRC_RADIO => Some(Source::Radio),
+            SRC_USB => Some(Source::Usb),
+            SRC_BLUETOOTH => Some(Source::Bluetooth),
+            SRC_IPOD => Some(Source::Ipod),
+            SRC_AUX => Some(Source::Aux),
+            SRC_NAVIGATION => Some(Source::Navigation),
+            _ => None,
+        }
+    }
+
+    /// 只有媒体音源有对应的播放器 section。
+    fn section(self) -> Option<MediaSection> {
+        match self {
+            Source::Usb => Some(MediaSection::Usb),
+            Source::Bluetooth => Some(MediaSection::Bluetooth),
+            Source::Ipod => Some(MediaSection::Ipod),
+            _ => None,
         }
     }
 }
@@ -209,11 +261,12 @@ enum RepeatMode {
 }
 
 impl RepeatMode {
-    fn cycle(self) -> Self {
-        match self {
-            RepeatMode::Off => RepeatMode::All,
-            RepeatMode::All => RepeatMode::One,
-            RepeatMode::One => RepeatMode::Off,
+    fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(RepeatMode::Off),
+            1 => Some(RepeatMode::All),
+            2 => Some(RepeatMode::One),
+            _ => None,
         }
     }
 
@@ -233,12 +286,12 @@ enum Direction {
     Down,
 }
 
-/// 曲目元数据（内置演示数据，静态字符串避免每次快照分配）。
-#[derive(Debug, Clone, Copy)]
+/// 曲目元数据。全部来自模块上报的 TRACK 消息。
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Track {
-    title: &'static str,
-    artist: &'static str,
-    album: &'static str,
+    title: String,
+    artist: String,
+    album: String,
     duration_ms: u64,
 }
 
@@ -273,7 +326,7 @@ fn next_rand(seed: &mut u64) -> u64 {
 /// 模块上报的一条电台（`STATION` 消息）。
 ///
 /// 以前这里是一张写死的 `STATIONS` 常量表 + `signal_for()` 按频率算假信号强度，
-/// 现在电台列表、台名、信号全部由收音模块经串口上报，主机不再持有电台真值。
+/// 现在电台列表、台名、信号全部由音频模块经串口上报，主机不再持有电台真值。
 #[derive(Debug, Clone)]
 struct Station {
     band: Band,
@@ -318,6 +371,9 @@ struct Radio {
     playing: bool,
     presets: Vec<Preset>,
     stations: Vec<Station>,
+    /// 列表版本号，供前端判断是否需要重建面板
+    stations_gen: u64,
+    presets_gen: u64,
 }
 
 impl Radio {
@@ -335,6 +391,8 @@ impl Radio {
             playing: false,
             presets: Vec::new(),
             stations: Vec::new(),
+            stations_gen: 0,
+            presets_gen: 0,
         }
     }
 
@@ -347,6 +405,7 @@ impl Radio {
                 self.presets.sort_by_key(|p| p.slot);
             }
         }
+        self.presets_gen += 1;
     }
 
     /// 按 (波段, 频率) 替换或追加电台条目。
@@ -362,6 +421,7 @@ impl Radio {
             Some(at) => self.stations[at] = station,
             None => self.stations.push(station),
         }
+        self.stations_gen += 1;
     }
 
     /// 当前波段下的电台，按频率升序。
@@ -373,28 +433,37 @@ impl Radio {
 }
 
 // ---------------------------------------------------------------------------
-// 播放器（USB / iPod / 蓝牙共用）
+// 播放器镜像（USB / iPod / 蓝牙共用）
 // ---------------------------------------------------------------------------
 
+/// 模块上报的播放状态镜像。主机不再推进进度、不再切歌 —— 这些都在模块侧。
 #[derive(Debug, Clone)]
 struct Player {
     tracks: Vec<Track>,
     index: usize,
     position_ms: u64,
+    duration_ms: u64,
     playing: bool,
     shuffle: bool,
     repeat: RepeatMode,
+    /// 是否收到过至少一条 PLAYER
+    reported: bool,
+    /// 曲库列表版本号，供前端判断是否需要重建面板
+    list_gen: u64,
 }
 
 impl Player {
-    fn new(tracks: Vec<Track>) -> Self {
+    fn new() -> Self {
         Self {
-            tracks,
+            tracks: Vec::new(),
             index: 0,
             position_ms: 0,
+            duration_ms: 0,
             playing: false,
             shuffle: false,
-            repeat: RepeatMode::All,
+            repeat: RepeatMode::Off,
+            reported: false,
+            list_gen: 0,
         }
     }
 
@@ -402,173 +471,123 @@ impl Player {
         self.tracks.get(self.index)
     }
 
-    /// 切歌（手动）：随机模式下随机选址，否则首尾循环。
-    fn bump(&mut self, forward: bool, rng: &mut u64) {
-        let len = self.tracks.len();
-        if len == 0 {
-            return;
-        }
-        let next = if self.shuffle && forward {
-            let pick = (next_rand(rng) as usize) % len;
-            if pick == self.index { (pick + 1) % len } else { pick }
-        } else if forward {
-            (self.index + 1) % len
+    fn apply_report(
+        &mut self,
+        index: u16,
+        position_ms: u32,
+        duration_ms: u32,
+        playing: bool,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) {
+        self.index = index as usize;
+        self.position_ms = position_ms as u64;
+        self.duration_ms = duration_ms as u64;
+        self.playing = playing;
+        self.shuffle = shuffle;
+        self.repeat = repeat;
+        self.reported = true;
+    }
+
+    /// 同步之外的流式 TRACK：按 index 替换/追加。index 大于当前长度时拒绝，
+    /// 避免模块发来一个稀疏索引把列表撑出空洞。
+    fn merge_track(&mut self, index: u16, track: Track) -> bool {
+        let at = index as usize;
+        if at < self.tracks.len() {
+            self.tracks[at] = track;
+        } else if at == self.tracks.len() {
+            self.tracks.push(track);
         } else {
-            (self.index + len - 1) % len
-        };
-        self.index = next;
-        self.position_ms = 0;
-        self.playing = true;
+            return false;
+        }
+        self.list_gen += 1;
+        true
     }
 
-    fn select(&mut self, index: usize) {
-        if index < self.tracks.len() {
-            self.index = index;
-            self.position_ms = 0;
-            self.playing = true;
+    /// END 时整块替换；按 index 排序并去重。
+    fn replace_tracks(&mut self, staged: Vec<(u16, Track)>) {
+        let mut sorted = staged;
+        sorted.sort_by_key(|(index, _)| *index);
+        let mut by_index = std::collections::BTreeMap::new();
+        for (index, track) in sorted {
+            by_index.insert(index, track);
         }
-    }
-
-    fn toggle(&mut self) -> bool {
-        self.playing = !self.playing;
-        self.playing
-    }
-
-    fn seek(&mut self, position_ms: u64) {
-        if let Some(t) = self.current() {
-            let limit = t.duration_ms.saturating_sub(500);
-            self.position_ms = position_ms.min(limit);
-        }
-    }
-
-    /// 推进播放进度，处理曲目结束（单曲循环 / 列表循环 / 停止）。
-    fn tick(&mut self, dt: u64, rng: &mut u64) {
-        if !self.playing {
-            return;
-        }
-        let duration = match self.current() {
-            Some(t) => t.duration_ms,
-            None => return,
-        };
-        if duration == 0 {
-            return;
-        }
-        self.position_ms += dt;
-        if self.position_ms < duration {
-            return;
-        }
-        // 曲目结束：把超出部分的时长顺延到下一曲，避免每首歌损失一次 tick 的进度。
-        let overshoot = self.position_ms - duration;
-        match self.repeat {
-            RepeatMode::One => self.position_ms = overshoot % duration,
-            _ => {
-                let len = self.tracks.len();
-                let next = if self.shuffle {
-                    (next_rand(rng) as usize) % len.max(1)
-                } else {
-                    self.index + 1
-                };
-                if next < len {
-                    self.index = next;
-                    self.position_ms = overshoot;
-                } else if self.repeat == RepeatMode::All {
-                    self.index = 0;
-                    self.position_ms = overshoot;
-                } else {
-                    self.position_ms = duration;
-                    self.playing = false;
-                }
-            }
-        }
+        self.tracks = by_index.into_values().collect();
+        self.list_gen += 1;
     }
 }
 
 #[derive(Debug, Clone)]
 struct BtDevice {
-    name: &'static str,
-    kind: &'static str,
+    /// 稳定 id，由模块分配；不是数组下标
+    id: u8,
+    name: String,
+    kind: BtKind,
 }
 
 #[derive(Debug, Clone)]
 struct Bluetooth {
     connected: bool,
-    device: &'static str,
+    device_id: Option<u8>,
     devices: Vec<BtDevice>,
     player: Player,
+    /// 是否收到过 BT_STATE
+    reported: bool,
+    devices_gen: u64,
 }
 
 impl Bluetooth {
     fn new() -> Self {
-        let mut player = Player::new(bt_tracks());
-        player.playing = true;
         Self {
-            connected: true,
-            device: "iPhone 15 Pro",
-            devices: vec![
-                BtDevice { name: "iPhone 15 Pro", kind: "phone" },
-                BtDevice { name: "HUAWEI P60", kind: "phone" },
-                BtDevice { name: "SoundCore 3", kind: "speaker" },
-            ],
-            player,
+            connected: false,
+            device_id: None,
+            devices: Vec::new(),
+            player: Player::new(),
+            reported: false,
+            devices_gen: 0,
         }
+    }
+
+    fn device(&self) -> Option<&BtDevice> {
+        self.device_id
+            .and_then(|id| self.devices.iter().find(|device| device.id == id))
+    }
+
+    fn merge_device(&mut self, device: BtDevice) {
+        match self
+            .devices
+            .iter()
+            .position(|candidate| candidate.id == device.id)
+        {
+            Some(at) => self.devices[at] = device,
+            None => self.devices.push(device),
+        }
+        self.devices.sort_by_key(|device| device.id);
+        self.devices_gen += 1;
+    }
+
+    fn replace_devices(&mut self, staged: Vec<BtDevice>) {
+        let mut sorted = staged;
+        sorted.sort_by_key(|device| device.id);
+        let mut by_id = std::collections::BTreeMap::new();
+        for device in sorted {
+            by_id.insert(device.id, device);
+        }
+        self.devices = by_id.into_values().collect();
+        self.devices_gen += 1;
     }
 }
 
 #[derive(Debug, Clone)]
 struct Aux {
     gain: u8,
-    /// 模拟输入电平（0..=100），由服务端按增益与抖动实时生成。
+    /// 模块上报的输入电平（0..=100）
     level: u8,
+    reported: bool,
 }
 
 // ---------------------------------------------------------------------------
-// 演示曲库
-// ---------------------------------------------------------------------------
-
-fn usb_tracks() -> Vec<Track> {
-    vec![
-        Track { title: "夜空中最亮的星", artist: "逃跑计划", album: "世界", duration_ms: 252_000 },
-        Track { title: "平凡之路", artist: "朴树", album: "猎户星座", duration_ms: 303_000 },
-        Track { title: "晴天", artist: "周杰伦", album: "叶惠美", duration_ms: 269_000 },
-        Track { title: "海阔天空", artist: "Beyond", album: "乐与怒", duration_ms: 326_000 },
-        Track { title: "起风了", artist: "买辣椒也用券", album: "起风了", duration_ms: 325_000 },
-        Track { title: "成都", artist: "赵雷", album: "无法长大", duration_ms: 329_000 },
-        Track { title: "孤勇者", artist: "陈奕迅", album: "孤勇者", duration_ms: 257_000 },
-        Track { title: "后来", artist: "刘若英", album: "我等你", duration_ms: 342_000 },
-        Track { title: "光辉岁月", artist: "Beyond", album: "命运派对", duration_ms: 300_000 },
-        Track { title: "稻香", artist: "周杰伦", album: "魔杰座", duration_ms: 223_000 },
-    ]
-}
-
-fn ipod_tracks() -> Vec<Track> {
-    vec![
-        Track { title: "Hotel California", artist: "Eagles", album: "Hotel California", duration_ms: 391_000 },
-        Track { title: "Shape of You", artist: "Ed Sheeran", album: "÷", duration_ms: 234_000 },
-        Track { title: "Rolling in the Deep", artist: "Adele", album: "21", duration_ms: 228_000 },
-        Track { title: "Vincent", artist: "Don McLean", album: "American Pie", duration_ms: 240_000 },
-        Track { title: "月亮代表我的心", artist: "邓丽君", album: "岛国之情歌", duration_ms: 207_000 },
-        Track { title: "江南", artist: "林俊杰", album: "第二天堂", duration_ms: 268_000 },
-        Track { title: "七里香", artist: "周杰伦", album: "七里香", duration_ms: 299_000 },
-        Track { title: "传奇", artist: "王菲", album: "传奇", duration_ms: 268_000 },
-        Track { title: "Blowing in the Wind", artist: "Bob Dylan", album: "Freewheelin'", duration_ms: 163_000 },
-        Track { title: "你的答案", artist: "阿冗", album: "你的答案", duration_ms: 222_000 },
-        Track { title: "慢慢喜欢你", artist: "莫文蔚", album: "我们在中场相遇", duration_ms: 232_000 },
-        Track { title: "Love Story", artist: "Taylor Swift", album: "Fearless", duration_ms: 236_000 },
-    ]
-}
-
-fn bt_tracks() -> Vec<Track> {
-    vec![
-        Track { title: "如愿", artist: "王菲", album: "如愿", duration_ms: 262_000 },
-        Track { title: "孤勇者", artist: "陈奕迅", album: "孤勇者", duration_ms: 257_000 },
-        Track { title: "Someone Like You", artist: "Adele", album: "21", duration_ms: 285_000 },
-        Track { title: "富士山下", artist: "陈奕迅", album: "What's Going On…?", duration_ms: 259_000 },
-        Track { title: "告白气球", artist: "周杰伦", album: "周杰伦的床边故事", duration_ms: 215_000 },
-    ]
-}
-
-// ---------------------------------------------------------------------------
-// 导航（离线模拟的高德地图数据）
+// 导航（主机本地维护，不经过串口）
 // ---------------------------------------------------------------------------
 
 /// 路线顶点，单位米：x 向东、y 向南，车辆当前位置为原点。
@@ -788,20 +807,18 @@ impl Nav {
 // 应用状态
 // ---------------------------------------------------------------------------
 
-/// 收音机串口链路自身的运行状况。
+/// 音频模块串口链路自身的运行状况。
 ///
-/// 与"收音机有没有信号"是两件不同的事：链路在线但停在两个电台之间的频点，
-/// 是完全正常的状态，不该被当成掉线。
+/// `port_open` 只表示端口打开；`online` 表示收到过至少一条合法状态帧。
+/// 两者拆开，才能在"端口开着但模块不说话"时显示等待，而不是先假装在线。
 #[derive(Debug, Clone)]
 struct Link {
     /// 端口名，空串表示本次运行没启用串口（`--no-serial` 或单元测试）
     port: String,
     baud: u32,
-    /// 已打开且未超时未收到帧
+    /// 端口已打开且收到过合法状态帧
     online: bool,
-    /// 串口本身是否通着（收到过 `Online` 且没收到过 `Offline`）。
-    /// 与 `online` 拆开才有意义：端口通着但没帧 = 模块静默，该探测；
-    /// 端口断了 = 等串口线程自己重开，探测只会往队列里堆废帧。
+    /// 串口本身是否通着（收到过 `Online` 且没收到过 `Offline`）
     port_open: bool,
     last_rx: Option<Instant>,
     /// 下一次保活探测的最早时刻。每次收发都往后推，避免刚连上又重复 QUERY。
@@ -810,12 +827,19 @@ struct Link {
     missed_probes: u8,
     /// 模块自报的型号 / 固件版本
     module: String,
+    /// 协议版本（CAPS）
+    proto: u8,
+    /// 可用音源位图（CAPS）
+    present: u8,
     frames: u64,
     /// 帧级异常计数：校验和不过、消息号不认识、字段非法都算在这里
     faults: u64,
-    /// 列表是否正在接收中（`LIST_SYNC(BEGIN)` 已到、`END` 未到）
-    syncing_stations: bool,
-    syncing_presets: bool,
+    /// 当前正在同步的列表位（一次只能有一个）
+    syncing_mask: u8,
+    /// 当前同步开始时刻，用于超时中止
+    sync_started_at: Option<Instant>,
+    /// 端口刚打开、还没收到首帧状态
+    awaiting_first_state: bool,
 }
 
 impl Link {
@@ -829,24 +853,33 @@ impl Link {
             missed_probes: 0,
             last_rx: None,
             module: String::new(),
+            proto: 0,
+            present: 0,
             frames: 0,
             faults: 0,
-            syncing_stations: false,
-            syncing_presets: false,
+            syncing_mask: 0,
+            sync_started_at: None,
+            awaiting_first_state: false,
         }
     }
 }
 
 struct AppState {
     source: Source,
+    /// 是否收到过 SOURCE。未上报前不把默认 radio 当成真值。
+    source_reported: bool,
     /// 当前音量，**以模块上报为准**（`STATUS.volume`）。
     volume: u8,
+    volume_reported: bool,
     /// 最近一次请求但尚未被任何上报覆盖的音量值。
     ///
     /// 只用来给连点的 `volume_step` 当基准：上报是异步的，若每次都拿旧的
-    /// `volume` 算，连按五次 +1 只会 +1。任何一帧上报到达即清空。
+    /// `volume` 算，连按五次 +1 只会 +1。任何一帧 STATUS 到达即清空。
     volume_want: Option<u8>,
     muted: bool,
+    muted_reported: bool,
+    /// 连点静音时的基准，语义同 `volume_want`
+    mute_want: Option<bool>,
     notice: String,
     radio: Radio,
     usb: Player,
@@ -858,13 +891,13 @@ struct AppState {
     started: Instant,
     rng: u64,
     events: VecDeque<String>,
-    /// 待下发给收音模块的完整帧。`None` 表示没启用串口：
-    /// 单元测试和 `--no-serial` 都走这条路，此时所有收音机指令只记 log 不外发。
+    /// 待下发给音频模块的完整帧。`None` 表示没启用串口：
+    /// 单元测试和 `--no-serial` 都走这条路，此时所有指令只记 log 不外发。
     radio_tx: Option<mpsc::Sender<Vec<u8>>>,
     /// 下行指令序号，只在 `push_cmd` 里自增。
     ///
     /// 不复用 `revision`：`revision` 是"主机指令版本"语义（README 与前端 `tRev` 都按此用），
-    /// 对所有指令无条件 +1；拿它当 seq 会让 Ping、导航这类与收音机无关的指令也占号，
+    /// 对所有指令无条件 +1；拿它当 seq 会让 Ping、导航这类与音频无关的指令也占号，
     /// 模块 ACK 里就会出现对不上号的空洞。
     seq: u8,
     link: Link,
@@ -872,21 +905,33 @@ struct AppState {
     /// 避免半截列表把 UI 闪成空。
     staging_stations: Vec<Station>,
     staging_presets: Vec<Preset>,
+    staging_usb_tracks: Vec<(u16, Track)>,
+    staging_ipod_tracks: Vec<(u16, Track)>,
+    staging_bt_tracks: Vec<(u16, Track)>,
+    staging_bt_devices: Vec<BtDevice>,
 }
 
 impl AppState {
     fn new() -> Self {
         let mut state = Self {
             source: Source::Radio,
-            volume: 22,
+            source_reported: false,
+            volume: 0,
+            volume_reported: false,
             volume_want: None,
             muted: false,
-            notice: String::from("系统就绪 · 等待操作"),
+            muted_reported: false,
+            mute_want: None,
+            notice: String::from("系统就绪 · 等待音频模块上报"),
             radio: Radio::new(),
-            usb: Player::new(usb_tracks()),
-            ipod: Player::new(ipod_tracks()),
+            usb: Player::new(),
+            ipod: Player::new(),
             bt: Bluetooth::new(),
-            aux: Aux { gain: 55, level: 0 },
+            aux: Aux {
+                gain: 0,
+                level: 0,
+                reported: false,
+            },
             nav: Nav::new(),
             revision: 0,
             started: Instant::now(),
@@ -897,9 +942,80 @@ impl AppState {
             link: Link::new(),
             staging_stations: Vec::new(),
             staging_presets: Vec::new(),
+            staging_usb_tracks: Vec::new(),
+            staging_ipod_tracks: Vec::new(),
+            staging_bt_tracks: Vec::new(),
+            staging_bt_devices: Vec::new(),
         };
-        state.log("主机启动完成，默认进入收音机");
+        state.log("主机启动完成，等待音频模块上报");
         state
+    }
+
+    /// `--no-serial` 显式开发模式：默认选中收音机（面板显示未连接），
+    /// 导航仍允许本地切入。正常串口离线不走这里。
+    fn enable_dev_mode(&mut self) {
+        self.source_reported = true;
+        self.log("开发模式：未启用串口，仅导航可本地演示");
+    }
+
+    fn syncing(&self, bit: u8) -> bool {
+        self.link.syncing_mask & bit != 0
+    }
+
+    fn player_mut(&mut self, section: MediaSection) -> &mut Player {
+        match section {
+            MediaSection::Usb => &mut self.usb,
+            MediaSection::Bluetooth => &mut self.bt.player,
+            MediaSection::Ipod => &mut self.ipod,
+        }
+    }
+
+    fn player(&self, section: MediaSection) -> &Player {
+        match section {
+            MediaSection::Usb => &self.usb,
+            MediaSection::Bluetooth => &self.bt.player,
+            MediaSection::Ipod => &self.ipod,
+        }
+    }
+
+    fn track_list_bit(section: MediaSection) -> u8 {
+        match section {
+            MediaSection::Usb => SYNC_USB_TRACKS,
+            MediaSection::Bluetooth => SYNC_BT_TRACKS,
+            MediaSection::Ipod => SYNC_IPOD_TRACKS,
+        }
+    }
+
+    fn clear_staging(&mut self) {
+        self.staging_stations.clear();
+        self.staging_presets.clear();
+        self.staging_usb_tracks.clear();
+        self.staging_ipod_tracks.clear();
+        self.staging_bt_tracks.clear();
+        self.staging_bt_devices.clear();
+    }
+
+    fn abort_sync(&mut self, reason: &str) {
+        if self.link.syncing_mask == 0 {
+            return;
+        }
+        self.link.faults += 1;
+        self.link.syncing_mask = 0;
+        self.link.sync_started_at = None;
+        self.clear_staging();
+        self.log(format!("列表同步中止：{reason}"));
+    }
+
+    /// `--no-serial` 下允许本地进入导航；正常模式（有串口句柄）只下发请求。
+    fn enter_navigation_locally(&mut self) {
+        self.source = Source::Navigation;
+        self.source_reported = true;
+        if self.nav.arrived() {
+            self.nav.traveled = 0.0;
+        }
+        self.nav.navigating = true;
+        let name = self.nav.route().name;
+        self.log(format!("导航：前往 {name}"));
     }
 
     fn log(&mut self, msg: impl Into<String>) {
@@ -911,7 +1027,7 @@ impl AppState {
         }
     }
 
-    // -- 收音机串口链路 ----------------------------------------------------
+    // -- 音频模块串口链路 --------------------------------------------------
 
     /// 把串口句柄接进状态机。由 `main()` 在端口打开成功后调用；
     /// 单元测试与 `--no-serial` 不调用它，`radio_tx` 保持 `None`。
@@ -936,7 +1052,7 @@ impl AppState {
         let seq = self.next_seq();
         let frame = cmd.frame(seq).map_err(|error| error.to_string())?;
         let Some(tx) = &self.radio_tx else {
-            return Err("收音机串口未启用".to_string());
+            return Err("音频模块串口未启用".to_string());
         };
         match tx.try_send(frame) {
             Ok(()) => Ok(format!("{} #{seq}", cmd.name())),
@@ -948,137 +1064,128 @@ impl AppState {
         }
     }
 
-    /// 下发收音机指令并给出一条回执提示。
+    /// 下发一条指令并给出回执提示。
     ///
-    /// 注意提示文案里**不能引用当前频率/台名**：指令刚下发、模块还没上报，
-    /// 此刻读 `self.radio.freq` 拿到的是上一条指令的旧值，写进提示就是骗人。
-    fn send_radio(&mut self, action: &str, cmd: DownCmd) {
+    /// 提示文案里**不能引用当前频率/台名/曲目**：指令刚下发、模块还没上报，
+    /// 此刻读到的是上一条指令的旧值，写进提示就是骗人。
+    fn send_cmd(&mut self, action: &str, cmd: DownCmd) {
         match self.push_cmd(cmd) {
             Ok(tag) => self.log(format!("{action}（已下发 {tag}）")),
             Err(reason) => self.log(format!("{action} 未下发：{reason}")),
         }
     }
 
-    /// 请求把音量设为 `value`。
-    ///
-    /// 音量跟频率、台名一样是**模块说了算**：这里只下发指令，界面上的数字要等
-    /// `STATUS` 回来才变。模块可能因为功放限幅只接受一半，也可能直接被实体旋钮
-    /// 抢先改过，本机自说自话地跳一个数字过去是骗人。
-    ///
-    /// 但"问不到人"的时候不能把音量条冻死，所以有两条回落：
-    /// 没启用串口（`--no-serial`、单元测试），或者模块已判离线。这两种情况下
-    /// 直接本地生效 —— 频率可以显示 `--.-`，音量条却没有合法的"未知"态可画。
+    /// 请求把音量设为 `value`。模块是音量权威，主机不本地改数字。
     fn request_volume(&mut self, value: u8) {
         let value = value.min(VOLUME_MAX);
-        if self.radio_tx.is_none() {
-            self.volume = value;
-            self.volume_want = None;
-            self.log(format!("音量 {value}"));
-            return;
-        }
-        if !self.link.online {
-            self.volume = value;
-            self.volume_want = None;
-            // 指令照发：模块可能只是沉默而非损坏，回来时会应用这一条；
-            // 真断了就会在重连时和其余积压一起丢掉，不会突然执行。
-            let _ = self.push_cmd(DownCmd::SetVolume { value });
-            self.log(format!("音量 {value}（模块离线，本机生效）"));
-            return;
-        }
         match self.push_cmd(DownCmd::SetVolume { value }) {
             Ok(tag) => {
                 // 记下请求值给连点的 volume_step 当基准（见 volume_want 注释）
                 self.volume_want = Some(value);
                 self.log(format!("音量请求 {value}（已下发 {tag}）"));
             }
-            // 队列满 / 串口线程退出：和离线同理，宁可本机生效也别让音量条失灵
-            Err(reason) => {
-                self.volume = value;
-                self.log(format!("音量 {value} 未下发（{reason}），本机生效"));
-            }
+            Err(reason) => self.log(format!("音量 {value} 未下发：{reason}")),
         }
     }
 
-    fn mirror_mute(&mut self) {
-        if self.radio_tx.is_none() {
-            return;
-        }
-        let muted = self.muted;
-        if let Err(reason) = self.push_cmd(DownCmd::SetMute { muted }) {
-            self.log(format!("静音状态未同步给模块：{reason}"));
+    /// 请求静音/取消静音。同样等 STATUS 的 bit4 回来才改界面。
+    fn request_mute(&mut self, muted: bool) {
+        let action = if muted { "静音" } else { "取消静音" };
+        match self.push_cmd(DownCmd::SetMute { muted }) {
+            Ok(tag) => {
+                self.mute_want = Some(muted);
+                self.log(format!("{action}（已下发 {tag}）"));
+            }
+            Err(reason) => self.log(format!("{action} 未下发：{reason}")),
         }
     }
 
     /// 应用一条链路事件。
     ///
     /// 这里**不动 `revision`**：`revision` 的语义是"主机指令版本"，只在 `apply()` 里自增；
-    /// 上报帧是模块的主动行为，不该伪装成主机下过的一条指令。链路活跃度由
-    /// `link.frames` / `radio.online` 表达。
+    /// 上报帧是模块的主动行为，不该伪装成主机下过的一条指令。
     fn apply_up(&mut self, event: LinkEvent) {
         match event {
             LinkEvent::Online { port, baud } => {
-                self.link.online = true;
+                // Online 只表示端口打开；首帧合法状态到达前不要假装在线。
                 self.link.port_open = true;
                 self.link.port = port.clone();
                 self.link.baud = baud;
-                // 静默计时从连接这一刻起算：模块若一直不吭声，两秒后就该判离线，
-                // 不能让 last_rx 停在 None 上永远不超时。
+                self.link.online = false;
+                self.link.awaiting_first_state = true;
                 self.link.last_rx = Some(Instant::now());
-                // 下面两条 QUERY 就算本次的探测，别紧接着再发第三条。
                 self.link.probe_after = Some(Instant::now());
-                self.log(format!("收音模块已连接 · {port} @{baud}"));
-                // 主动拉一次初态：只在变化时上报的模块不会自己把首屏填满。
-                self.send_radio("请求模块上报当前状态", DownCmd::QueryStatus);
-                self.send_radio("请求模块上报电台列表", DownCmd::QueryList);
+                self.link.missed_probes = 0;
+                self.log(format!("音频模块串口已打开 · {port} @{baud}，等待上报"));
+                if let Err(reason) = self.push_cmd(DownCmd::QueryAll) {
+                    self.log(format!("请求模块上报全量状态未下发：{reason}"));
+                }
             }
             LinkEvent::Offline { reason } => {
                 self.link.online = false;
-                // 端口断了就别探测了：串口线程自己会按 RECONNECT_DELAY 重开，
-                // 此时往队列里塞 QUERY，重连成功时又整批丢掉，纯属刷屏。
                 self.link.port_open = false;
-                self.log(format!("收音模块连接中断：{reason}"));
+                self.link.awaiting_first_state = false;
+                self.link.missed_probes = 0;
+                self.volume_want = None;
+                self.mute_want = None;
+                self.abort_sync("连接中断");
+                self.log(format!("音频模块连接中断：{reason}"));
             }
             LinkEvent::Fault(detail) => {
                 self.link.faults += 1;
-                self.log(format!("收音模块数据异常：{detail}"));
+                self.log(format!("音频模块数据异常：{detail}"));
             }
             LinkEvent::Up(msg) => self.apply_up_msg(msg),
         }
     }
 
     /// 应用一条已解码的上报消息。所有字段都做防御式校验：脏数据宁可丢弃并计数，
-    /// 也不要让它把 UI 变成一个看起来可信、其实是错的电台。
+    /// 也不要让它把 UI 变成一个看起来可信、其实是错的状态。
     fn apply_up_msg(&mut self, msg: UpMsg) {
-        self.link.frames += 1;
+        // ACK 只写提示，不改任何状态；也不参与"在线"判定和静默计时。
+        // 一个只回 ACK、不心跳的模块不能把链路伪装成持续在线。
+        if let UpMsg::Ack { seq, cmd, ok } = &msg {
+            let result = if *ok { "已接受" } else { "被拒绝" };
+            self.log(format!(
+                "模块回执 {} #{seq} · {result}",
+                radio_link::down_cmd_name(*cmd)
+            ));
+            return;
+        }
+
         self.link.last_rx = Some(Instant::now());
         self.link.probe_after = Some(Instant::now());
-        // 有人答话，之前的沉默就不算数了
+        self.link.frames += 1;
         self.link.missed_probes = 0;
-        // 静默之后又收到帧，说明是保活探测把模块叫回来了。端口从没断过，
-        // 所以不会重走 `Online` 分支，这里补拉一次列表 —— 模块若中途重启过，
-        // 主机手里那份电台表已经是上一个模块的了。
-        let recovered = !self.link.online && self.link.port_open;
+        let was_awaiting = self.link.awaiting_first_state;
+        self.link.awaiting_first_state = false;
+        // 端口没断、只是之前静默判离线：模块可能重启过，必须重拉全量。
+        let recovered = !self.link.online && self.link.port_open && !was_awaiting;
         self.link.online = true;
         if recovered {
-            self.log("收音模块恢复上报");
-            let _ = self.push_cmd(DownCmd::QueryList);
+            self.log("音频模块恢复上报");
+            if let Err(reason) = self.push_cmd(DownCmd::QueryAll) {
+                self.log(format!("重新拉取全量状态未下发：{reason}"));
+            }
         }
 
         match msg {
             UpMsg::Status(status) => {
                 let Some(band) = Band::from_wire(status.band) else {
                     self.link.faults += 1;
-                    self.log(format!("收音模块上报未知波段 0x{:02X}，已丢弃", status.band));
+                    self.log(format!("音频模块上报未知波段 0x{:02X}，已丢弃", status.band));
                     return;
                 };
                 self.radio.band = band;
                 self.radio.freq = band.clamp_freq(freq_from_wire(status.band, status.freq_raw));
                 self.radio.signal = status.signal.min(100);
-                // 音量以模块为准：实体旋钮、方向盘按键、功放限幅都在它那边发生，
-                // 主机只有"请求"的份。请求值一旦被任何上报越过就作废，
-                // 免得一次被拒绝的请求永久影响后续 ±。
+                // 音量与静音都以模块为准：实体旋钮、功放限幅、全局静音都在它那边发生。
                 self.volume = status.volume.min(VOLUME_MAX);
+                self.volume_reported = true;
                 self.volume_want = None;
+                self.muted = status.muted;
+                self.muted_reported = true;
+                self.mute_want = None;
                 self.radio.stereo = status.stereo && band == Band::Fm;
                 self.radio.has_signal = status.locked;
                 self.radio.rds_valid = status.rds_valid;
@@ -1111,7 +1218,11 @@ impl AppState {
                     freq: band.clamp_freq(freq_from_wire(code, freq_raw)),
                     name,
                 };
-                if self.link.syncing_stations {
+                if self.syncing(SYNC_STATIONS) {
+                    if self.staging_stations.len() >= MAX_STATIONS {
+                        self.abort_sync("电台列表超限");
+                        return;
+                    }
                     self.staging_stations.push(station);
                 } else {
                     self.radio.put_station(station);
@@ -1126,7 +1237,7 @@ impl AppState {
             } => {
                 if slot == 0 || slot > PRESET_MAX {
                     self.link.faults += 1;
-                    self.log(format!("收音模块上报非法预设槽位 {slot}，已丢弃"));
+                    self.log(format!("音频模块上报非法预设槽位 {slot}，已丢弃"));
                     return;
                 }
                 let Some(band) = Band::from_wire(code) else {
@@ -1140,77 +1251,241 @@ impl AppState {
                     freq: band.clamp_freq(freq_from_wire(code, freq_raw)),
                     label,
                 };
-                if self.link.syncing_presets {
+                if self.syncing(SYNC_PRESETS) {
+                    if self.staging_presets.len() >= MAX_PRESETS {
+                        self.abort_sync("预设列表超限");
+                        return;
+                    }
                     self.staging_presets.push(preset);
                 } else {
                     self.radio.put_preset(preset);
                 }
             }
 
-            UpMsg::ListSync {
-                begin,
-                stations,
-                presets,
+            UpMsg::ListSync { begin, mask } => self.apply_list_sync(begin, mask),
+
+            UpMsg::Ack { .. } => unreachable!("ACK 已在函数开头处理"),
+
+            UpMsg::ModuleInfo(info) => {
+                self.log(format!("音频模块 · {info}"));
+                self.link.module = info;
+            }
+
+            UpMsg::Source { source } => {
+                let Some(next) = Source::from_wire(source) else {
+                    self.link.faults += 1;
+                    self.log(format!("音频模块上报未知音源 0x{source:02X}，已丢弃"));
+                    return;
+                };
+                // 模块会以 5Hz 重复上报 SOURCE；只有真正变化时才记提示、才做"进入导航"
+                // 的副作用。否则重复上报会把用户刚暂停的导航又设回导航中。
+                let changed = !self.source_reported || self.source != next;
+                self.source = next;
+                self.source_reported = true;
+                if changed {
+                    if next == Source::Navigation {
+                        if self.nav.arrived() {
+                            self.nav.traveled = 0.0;
+                        }
+                        self.nav.navigating = true;
+                    }
+                    self.log(format!("音源已切换到 {}", next.label()));
+                }
+            }
+
+            UpMsg::Player {
+                section,
+                index,
+                position_ms,
+                duration_ms,
+                playing,
+                shuffle,
+                repeat,
             } => {
-                if begin {
-                    // BEGIN 只清暂存区，生效列表原样留着，END 才整块替换 ——
-                    // 否则重传瞬间 UI 会闪成空列表。
-                    if stations {
-                        self.staging_stations.clear();
-                        self.link.syncing_stations = true;
+                let Some(repeat) = RepeatMode::from_wire(repeat) else {
+                    self.link.faults += 1;
+                    self.log(format!("{} 播放状态含非法循环模式，已丢弃", section.label()));
+                    return;
+                };
+                self.player_mut(section).apply_report(
+                    index,
+                    position_ms,
+                    duration_ms,
+                    playing,
+                    shuffle,
+                    repeat,
+                );
+            }
+
+            UpMsg::Track {
+                section,
+                index,
+                duration_ms,
+                title,
+                artist,
+                album,
+            } => {
+                let track = Track {
+                    title,
+                    artist,
+                    album,
+                    duration_ms: duration_ms as u64,
+                };
+                if self.syncing(Self::track_list_bit(section)) {
+                    let len = match section {
+                        MediaSection::Usb => self.staging_usb_tracks.len(),
+                        MediaSection::Bluetooth => self.staging_bt_tracks.len(),
+                        MediaSection::Ipod => self.staging_ipod_tracks.len(),
+                    };
+                    if len >= MAX_TRACKS {
+                        self.abort_sync("曲库超限");
+                        return;
                     }
-                    if presets {
-                        self.staging_presets.clear();
-                        self.link.syncing_presets = true;
+                    match section {
+                        MediaSection::Usb => self.staging_usb_tracks.push((index, track)),
+                        MediaSection::Bluetooth => self.staging_bt_tracks.push((index, track)),
+                        MediaSection::Ipod => self.staging_ipod_tracks.push((index, track)),
                     }
-                } else {
-                    if stations {
-                        self.radio.stations = std::mem::take(&mut self.staging_stations);
-                        self.link.syncing_stations = false;
-                    }
-                    if presets {
-                        self.radio.presets = std::mem::take(&mut self.staging_presets);
-                        self.radio.presets.sort_by_key(|p| p.slot);
-                        self.link.syncing_presets = false;
-                    }
+                } else if !self.player_mut(section).merge_track(index, track) {
+                    self.link.faults += 1;
+                    let len = self.player(section).tracks.len();
                     self.log(format!(
-                        "电台列表已更新 · {} 个电台 / {} 个预设",
-                        self.radio.stations.len(),
-                        self.radio.presets.len()
+                        "{} 曲目索引 {index} 越界（当前 {len} 首），已丢弃",
+                        section.label()
                     ));
                 }
             }
 
-            UpMsg::Ack { seq, cmd, ok } => {
-                let result = if ok { "已接受" } else { "被拒绝" };
-                self.log(format!(
-                    "模块回执 {} #{seq} · {result}",
-                    radio_link::down_cmd_name(cmd)
-                ));
+            UpMsg::BtDevice {
+                device_id,
+                kind,
+                name,
+            } => {
+                let device = BtDevice {
+                    id: device_id,
+                    name,
+                    kind,
+                };
+                if self.syncing(SYNC_BT_DEVICES) {
+                    if self.staging_bt_devices.len() >= MAX_BT_DEVICES {
+                        self.abort_sync("蓝牙设备列表超限");
+                        return;
+                    }
+                    self.staging_bt_devices.push(device);
+                } else {
+                    self.bt.merge_device(device);
+                }
             }
 
-            UpMsg::ModuleInfo(info) => {
-                self.log(format!("收音模块 · {info}"));
-                self.link.module = info;
+            UpMsg::BtState {
+                connected,
+                device_id,
+            } => {
+                self.bt.connected = connected;
+                self.bt.device_id = if connected { Some(device_id) } else { None };
+                self.bt.reported = true;
+                if connected && self.bt.device().is_none() {
+                    self.link.faults += 1;
+                    self.log(format!("蓝牙已连接未知设备 id={device_id}，等待设备列表"));
+                }
+            }
+
+            UpMsg::Aux { gain, level } => {
+                self.aux.gain = gain.min(100);
+                self.aux.level = level.min(100);
+                self.aux.reported = true;
+            }
+
+            UpMsg::Caps { proto, present } => {
+                self.link.proto = proto;
+                self.link.present = present;
+                self.log(format!("音频模块协议 v{proto} · 可用音源 0x{present:02X}"));
             }
         }
     }
 
-    /// 对当前音源的播放器切歌，返回新曲目标题。
-    ///
-    /// 这里先把 `rng` 拷出来再用，避免 `media_mut()` 与 `&mut self.rng`
-    /// 同时对 `self` 产生可变借用。
-    fn bump_current(&mut self, forward: bool) -> Option<&'static str> {
-        let mut rng = self.rng;
-        let title = match self.media_mut() {
-            Some(player) => {
-                player.bump(forward, &mut rng);
-                player.current().map(|track| track.title)
+    /// 应用 LIST_SYNC。严格匹配 BEGIN/END 的列表位，任何不一致都不替换生效列表。
+    fn apply_list_sync(&mut self, begin: bool, mask: u8) {
+        if begin {
+            if self.link.syncing_mask != 0 {
+                self.abort_sync("收到新的 BEGIN，放弃上一次未完成的同步");
             }
-            None => None,
+            match mask {
+                SYNC_STATIONS => self.staging_stations.clear(),
+                SYNC_PRESETS => self.staging_presets.clear(),
+                SYNC_USB_TRACKS => self.staging_usb_tracks.clear(),
+                SYNC_IPOD_TRACKS => self.staging_ipod_tracks.clear(),
+                SYNC_BT_TRACKS => self.staging_bt_tracks.clear(),
+                SYNC_BT_DEVICES => self.staging_bt_devices.clear(),
+                _ => {
+                    self.link.faults += 1;
+                    self.log(format!("未知列表位 0x{mask:02X}，已丢弃"));
+                    return;
+                }
+            }
+            self.link.syncing_mask = mask;
+            self.link.sync_started_at = Some(Instant::now());
+            self.log(format!("开始接收{}列表", list_name(mask)));
+            return;
+        }
+
+        if self.link.syncing_mask == 0 {
+            self.link.faults += 1;
+            self.log(format!("收到无 BEGIN 的 {} END，已忽略", list_name(mask)));
+            return;
+        }
+        if self.link.syncing_mask != mask {
+            self.log(format!(
+                "列表 END 与 BEGIN 不匹配（BEGIN 0x{:02X} / END 0x{mask:02X}），已放弃",
+                self.link.syncing_mask
+            ));
+            self.abort_sync("END 与 BEGIN 不匹配");
+            return;
+        }
+
+        self.link.syncing_mask = 0;
+        self.link.sync_started_at = None;
+        let count = match mask {
+            SYNC_STATIONS => {
+                self.radio.stations = std::mem::take(&mut self.staging_stations);
+                if self.radio.stations.len() > MAX_STATIONS {
+                    self.radio.stations.truncate(MAX_STATIONS);
+                }
+                self.radio.stations_gen += 1;
+                self.radio.stations.len()
+            }
+            SYNC_PRESETS => {
+                self.radio.presets = std::mem::take(&mut self.staging_presets);
+                self.radio.presets.sort_by_key(|p| p.slot);
+                if self.radio.presets.len() > MAX_PRESETS {
+                    self.radio.presets.truncate(MAX_PRESETS);
+                }
+                self.radio.presets_gen += 1;
+                self.radio.presets.len()
+            }
+            SYNC_USB_TRACKS => {
+                let staged = std::mem::take(&mut self.staging_usb_tracks);
+                self.usb.replace_tracks(staged);
+                self.usb.tracks.len()
+            }
+            SYNC_IPOD_TRACKS => {
+                let staged = std::mem::take(&mut self.staging_ipod_tracks);
+                self.ipod.replace_tracks(staged);
+                self.ipod.tracks.len()
+            }
+            SYNC_BT_TRACKS => {
+                let staged = std::mem::take(&mut self.staging_bt_tracks);
+                self.bt.player.replace_tracks(staged);
+                self.bt.player.tracks.len()
+            }
+            SYNC_BT_DEVICES => {
+                let staged = std::mem::take(&mut self.staging_bt_devices);
+                self.bt.replace_devices(staged);
+                self.bt.devices.len()
+            }
+            _ => 0,
         };
-        self.rng = rng;
-        title
+        self.log(format!("{}列表已更新 · {count} 条", list_name(mask)));
     }
 
     /// 切换目的地（上一曲 / 下一曲键位在导航下的含义），重新规划并从头开始。
@@ -1227,46 +1502,29 @@ impl AppState {
         self.log(format!("重新规划路线 → {name}"));
     }
 
-    /// 当前音源对应的播放器（收音机 / AUX / 导航返回 None）。
-    fn media_mut(&mut self) -> Option<&mut Player> {
-        match self.source {
-            Source::Usb => Some(&mut self.usb),
-            Source::Ipod => Some(&mut self.ipod),
-            Source::Bluetooth => {
-                if self.bt.connected {
-                    Some(&mut self.bt.player)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+    /// 当前音源对应的媒体 section（收音机 / AUX / 导航返回 None）。
+    fn current_section(&self) -> Option<MediaSection> {
+        self.source.section()
     }
 
     fn tick(&mut self, dt: u64) {
-        let source = self.source;
-        match source {
-            // 收音机不再由主机自己抖信号强度：全部数值都是模块上报的镜像。
-            Source::Radio => {}
-            Source::Usb => Player::tick(&mut self.usb, dt, &mut self.rng),
-            Source::Ipod => Player::tick(&mut self.ipod, dt, &mut self.rng),
-            Source::Bluetooth => {
-                if self.bt.connected {
-                    Player::tick(&mut self.bt.player, dt, &mut self.rng);
-                }
-            }
-            Source::Aux => {
-                // 模拟线路电平：随增益抬升，并叠加抖动模拟音乐起伏。
-                let base = (self.aux.gain as i32 * 3) / 4;
-                let jitter = (next_rand(&mut self.rng) % 24) as i32;
-                self.aux.level = (base + jitter - 7).clamp(0, 100) as u8;
-            }
-            Source::Navigation => self.nav.tick(dt, &mut self.rng),
+        // 只有导航仍在主机本地推进；媒体播放进度全部由模块上报。
+        if self.source == Source::Navigation {
+            self.nav.tick(dt, &mut self.rng);
+        }
+
+        // 列表同步超时：模块发了一半就掉线/卡死时不能永久 loading。
+        if self.link.syncing_mask != 0
+            && self
+                .link
+                .sync_started_at
+                .is_some_and(|at| at.elapsed() >= SYNC_TIMEOUT)
+        {
+            self.abort_sync("同步超时");
         }
 
         // 链路静默判定与当前音源无关：模块连着的时候一直在上报，
-        // 静默超过阈值就是断了（拔线、模块死机、对端模拟器退出），
-        // 哪怕此刻听的是 USB 也该把收音机页转成离线。
+        // 静默超过阈值就是断了（拔线、模块死机、对端模拟器退出）。
         let stale = self
             .link
             .last_rx
@@ -1282,12 +1540,18 @@ impl AppState {
             if !can_probe {
                 self.link.online = false;
                 self.link.missed_probes = 0;
-                self.log("收音模块静默超时，判定为离线");
+                self.volume_want = None;
+                self.mute_want = None;
+                self.abort_sync("静默超时");
+                self.log("音频模块静默超时，判定为离线");
             } else if probe_due && self.link.missed_probes >= RADIO_LINK_PROBE_MAX_MISSED {
                 // 连探两次都没人应，才认定真断了
                 self.link.online = false;
                 self.link.missed_probes = 0;
-                self.log("收音模块静默超时，判定为离线");
+                self.volume_want = None;
+                self.mute_want = None;
+                self.abort_sync("静默超时");
+                self.log("音频模块静默超时，判定为离线");
             } else if probe_due {
                 self.link.missed_probes += 1;
                 self.link.probe_after = Some(Instant::now());
@@ -1314,26 +1578,25 @@ impl AppState {
         let source = self.source;
         match command {
             Command::SelectSource { source: next } => {
-                self.source = next;
-                match next {
-                    Source::Usb if !self.usb.tracks.is_empty() => self.usb.playing = true,
-                    Source::Ipod if !self.ipod.tracks.is_empty() => self.ipod.playing = true,
-                    Source::Bluetooth if self.bt.connected => self.bt.player.playing = true,
-                    Source::Navigation => {
-                        if self.nav.arrived() {
-                            self.nav.traveled = 0.0;
-                        }
-                        self.nav.navigating = true;
+                if next == Source::Navigation {
+                    self.nav.navigating = true;
+                    if self.nav.arrived() {
+                        self.nav.traveled = 0.0;
                     }
-                    _ => {}
                 }
-                if next == Source::Bluetooth && !self.bt.connected {
-                    self.log("蓝牙未连接，请先在右侧选择设备");
-                } else if next == Source::Navigation {
-                    let name = self.nav.route().name;
-                    self.log(format!("导航：前往 {name}"));
+                if self.radio_tx.is_none() {
+                    if next == Source::Navigation {
+                        self.enter_navigation_locally();
+                    } else {
+                        self.log(format!("未启用串口，无法切换到 {}", next.label()));
+                    }
                 } else {
-                    self.log(format!("已切换到 {}", next.label()));
+                    self.send_cmd(
+                        &format!("切换到 {}", next.label()),
+                        DownCmd::SetSource {
+                            source: next.to_wire(),
+                        },
+                    );
                 }
             }
 
@@ -1351,9 +1614,8 @@ impl AppState {
                     }
                 }
                 _ => {
-                    if let Some(player) = self.media_mut() {
-                        let playing = player.toggle();
-                        self.log(if playing { "继续播放" } else { "已暂停" });
+                    if let Some(section) = self.current_section() {
+                        self.send_cmd("播放/暂停", DownCmd::PlayPause { section });
                     } else {
                         self.log("当前音源不可用");
                     }
@@ -1363,43 +1625,51 @@ impl AppState {
             Command::Next => match source {
                 Source::Radio => {
                     // 搜台由模块执行：主机只发方向，不猜结果频率。
-                    self.send_radio("向上搜台", DownCmd::Seek { forward: true });
+                    self.send_cmd("向上搜台", DownCmd::Seek { forward: true });
                 }
                 Source::Navigation => self.switch_destination(true),
-                _ => match self.bump_current(true) {
-                    Some(title) => self.log(format!("下一曲：{title}")),
-                    None => self.log("当前音源没有可播放曲目"),
-                },
+                Source::Aux => self.log("AUX 播放由外部设备控制"),
+                _ => {
+                    if let Some(section) = self.current_section() {
+                        self.send_cmd("下一曲", DownCmd::Next { section });
+                    } else {
+                        self.log("当前音源没有可播放曲目");
+                    }
+                }
             },
 
             Command::Prev => match source {
                 Source::Radio => {
-                    self.send_radio("向下搜台", DownCmd::Seek { forward: false });
+                    self.send_cmd("向下搜台", DownCmd::Seek { forward: false });
                 }
                 Source::Navigation => self.switch_destination(false),
-                _ => match self.bump_current(false) {
-                    Some(title) => self.log(format!("上一曲：{title}")),
-                    None => self.log("当前音源没有可播放曲目"),
-                },
+                Source::Aux => self.log("AUX 播放由外部设备控制"),
+                _ => {
+                    if let Some(section) = self.current_section() {
+                        self.send_cmd("上一曲", DownCmd::Prev { section });
+                    } else {
+                        self.log("当前音源没有可播放曲目");
+                    }
+                }
             },
 
             Command::Seek { position_ms } => {
-                if let Some(player) = self.media_mut() {
-                    player.seek(position_ms);
-                    let text = fmt_ms(player.position_ms);
-                    self.log(format!("定位到 {text}"));
+                if let Some(section) = self.current_section() {
+                    let position_ms = position_ms.min(u32::MAX as u64) as u32;
+                    self.send_cmd(
+                        &format!("定位到 {}", fmt_ms(position_ms as u64)),
+                        DownCmd::SeekMedia {
+                            section,
+                            position_ms,
+                        },
+                    );
                 } else {
                     self.log("当前音源不支持进度定位");
                 }
             }
 
             Command::SetVolume { value } => {
-                // 静音是主机侧的全局概念（对六个音源都成立，模块只管收音机那一路），
-                // 所以它仍由主机翻，只是顺带告知模块；音量则反过来，以模块上报为准。
-                if value.min(VOLUME_MAX) > 0 && self.muted {
-                    self.muted = false;
-                    self.mirror_mute();
-                }
+                // 模块收到 >0 的音量会自动解除静音并在 STATUS 里回报，主机不本地翻位。
                 self.request_volume(value);
             }
 
@@ -1408,39 +1678,31 @@ impl AppState {
                 // 往往还没回来，全按旧值算的话五连点只等于 +1。
                 let base = self.volume_want.unwrap_or(self.volume) as i16;
                 let value = (base + delta as i16).clamp(0, VOLUME_MAX as i16) as u8;
-                if value > 0 && self.muted {
-                    self.muted = false;
-                    self.mirror_mute();
-                }
                 self.request_volume(value);
             }
 
             Command::ToggleMute => {
-                self.muted = !self.muted;
-                self.log(if self.muted { "已静音" } else { "取消静音" });
-                self.mirror_mute();
+                let desired = self.mute_want.unwrap_or(self.muted);
+                self.request_mute(!desired);
             }
 
             Command::SetMute { value } => {
-                self.muted = value;
-                self.log(if value { "已静音" } else { "取消静音" });
-                self.mirror_mute();
+                self.request_mute(value);
             }
 
             Command::SetBand { band } => {
                 if band == self.radio.band {
                     // 已经在该波段：不发无谓的帧，但仍算一次交互，revision 照加。
-                    // （这里原先是个 `return`，会连带跳过函数末尾的 revision 自增。）
                     self.log(format!("已在 {} 波段", band.label()));
                 } else {
                     let action = format!("切换到 {} 波段", band.label());
-                    self.send_radio(&action, DownCmd::SetBand { band: band.to_wire() });
+                    self.send_cmd(&action, DownCmd::SetBand { band: band.to_wire() });
                 }
             }
 
             Command::Tune { direction } => {
                 let forward = matches!(direction, Direction::Up);
-                self.send_radio(
+                self.send_cmd(
                     if forward { "向上步进调谐" } else { "向下步进调谐" },
                     DownCmd::TuneStep { forward },
                 );
@@ -1448,7 +1710,7 @@ impl AppState {
 
             Command::SeekStation { direction } => {
                 let forward = matches!(direction, Direction::Up);
-                self.send_radio(
+                self.send_cmd(
                     if forward { "向上搜台" } else { "向下搜台" },
                     DownCmd::Seek { forward },
                 );
@@ -1460,7 +1722,7 @@ impl AppState {
                     self.log(format!("预设槽位非法：{slot}（有效 1..={PRESET_MAX}）"));
                 } else {
                     let action = format!("调用预设 P{slot}");
-                    self.send_radio(&action, DownCmd::SelectPreset { slot: slot as u8 });
+                    self.send_cmd(&action, DownCmd::SelectPreset { slot: slot as u8 });
                 }
             }
 
@@ -1469,7 +1731,7 @@ impl AppState {
                 // 但"锁定成功"要等模块上报，这里不能提前宣布。
                 let clamped = band.clamp_freq(freq);
                 let action = format!("调谐到 {}", freq_text(band, clamped));
-                self.send_radio(
+                self.send_cmd(
                     &action,
                     DownCmd::SetFreq {
                         band: band.to_wire(),
@@ -1479,45 +1741,60 @@ impl AppState {
             }
 
             Command::SelectTrack { index } => {
-                if let Some(player) = self.media_mut() {
-                    player.select(index);
-                    let title = player.current().map(|t| t.title).unwrap_or("—");
-                    self.log(format!("播放：{title}"));
+                if let Some(section) = self.current_section() {
+                    if index > u16::MAX as usize {
+                        self.log(format!("曲目索引过大：{index}"));
+                    } else {
+                        let action = format!("播放第 {} 首", index + 1);
+                        self.send_cmd(
+                            &action,
+                            DownCmd::SelectTrack {
+                                section,
+                                index: index as u16,
+                            },
+                        );
+                    }
                 } else {
                     self.log("当前音源没有曲目列表");
                 }
             }
 
             Command::ToggleShuffle => {
-                if let Some(player) = self.media_mut() {
-                    player.shuffle = !player.shuffle;
-                    let shuffle = player.shuffle;
-                    self.log(if shuffle { "随机播放已开启" } else { "随机播放已关闭" });
+                if let Some(section) = self.current_section() {
+                    self.send_cmd("切换随机播放", DownCmd::ToggleShuffle { section });
+                } else {
+                    self.log("当前音源不支持随机播放");
                 }
             }
 
             Command::CycleRepeat => {
-                if let Some(player) = self.media_mut() {
-                    player.repeat = player.repeat.cycle();
-                    let label = player.repeat.label();
-                    self.log(format!("播放模式：{label}"));
+                if let Some(section) = self.current_section() {
+                    self.send_cmd("切换循环模式", DownCmd::CycleRepeat { section });
+                } else {
+                    self.log("当前音源不支持循环模式");
                 }
             }
 
-            Command::ConnectDevice { index } => {
-                if let Some(device) = self.bt.devices.get(index) {
-                    let name = device.name;
-                    self.bt.connected = true;
-                    self.bt.device = name;
-                    self.bt.player.playing = true;
-                    self.source = Source::Bluetooth;
-                    self.log(format!("已连接蓝牙设备 {name}"));
-                }
+            Command::ConnectDevice { device_id } => {
+                let name = self
+                    .bt
+                    .devices
+                    .iter()
+                    .find(|device| device.id == device_id)
+                    .map(|device| device.name.clone());
+                let action = match &name {
+                    Some(name) => format!("连接蓝牙设备 {name}"),
+                    None => format!("连接蓝牙设备 #{device_id}"),
+                };
+                self.send_cmd(&action, DownCmd::ConnectDevice { device_id });
             }
 
             Command::SetAuxGain { value } => {
-                self.aux.gain = value.min(100);
-                self.log(format!("AUX 输入增益 {}%", self.aux.gain));
+                let gain = value.min(100);
+                self.send_cmd(
+                    &format!("AUX 输入增益 {gain}%"),
+                    DownCmd::SetAuxGain { gain },
+                );
             }
 
             Command::SelectDestination { index } => {
@@ -1525,8 +1802,18 @@ impl AppState {
                     self.nav.dest = index;
                     self.nav.traveled = 0.0;
                     self.nav.navigating = true;
-                    self.source = Source::Navigation;
-                    self.log(format!("开始导航 → {} · {}", dest.name, dest.address));
+                    if self.radio_tx.is_none() {
+                        self.source = Source::Navigation;
+                        self.source_reported = true;
+                        self.log(format!("导航：前往 {}（开发模式）", dest.name));
+                    } else {
+                        self.send_cmd(
+                            &format!("开始导航 → {}", dest.name),
+                            DownCmd::SetSource {
+                                source: SRC_NAVIGATION,
+                            },
+                        );
+                    }
                 } else {
                     self.log("目的地不存在");
                 }
@@ -1549,17 +1836,43 @@ impl AppState {
         StateView {
             source: self.source,
             source_label: self.source.label(),
+            source_reported: self.source_reported,
             volume: self.volume,
             muted: self.muted,
             notice: self.notice.clone(),
             events: self.events.iter().cloned().collect(),
+            device: self.device_view(),
             now: self.now_playing(),
             radio: self.radio_view(),
-            usb: self.usb.view(),
-            ipod: self.ipod.view(),
-            bt: self.bt.view(),
-            aux: AuxView { gain: self.aux.gain, level: self.aux.level },
+            usb: self.usb.view(self.syncing(SYNC_USB_TRACKS)),
+            ipod: self.ipod.view(self.syncing(SYNC_IPOD_TRACKS)),
+            bt: self
+                .bt
+                .view(self.syncing(SYNC_BT_TRACKS), self.syncing(SYNC_BT_DEVICES)),
+            aux: AuxView {
+                gain: self.aux.gain,
+                level: self.aux.level,
+                reported: self.aux.reported,
+                present: self.link.present & radio_link::PRESENT_AUX != 0,
+            },
             navigation: self.nav_view(),
+        }
+    }
+
+    fn device_view(&self) -> DeviceView {
+        DeviceView {
+            enabled: self.radio_tx.is_some(),
+            online: self.link.online,
+            port_open: self.link.port_open,
+            port: self.link.port.clone(),
+            baud: self.link.baud,
+            module: self.link.module.clone(),
+            frames: self.link.frames,
+            proto: self.link.proto,
+            present: self.link.present,
+            source_reported: self.source_reported,
+            volume_reported: self.volume_reported,
+            muted_reported: self.muted_reported,
         }
     }
 
@@ -1569,7 +1882,11 @@ impl AppState {
     /// 合成一句"无信号"会把拔了线说成是没收到电台。
     fn radio_title(&self) -> String {
         if !self.link.online {
-            return String::from("收音模块未连接");
+            return if self.link.port_open {
+                String::from("端口已打开，等待模块上报")
+            } else {
+                String::from("音频模块未连接")
+            };
         }
         if !self.radio.station.is_empty() {
             return self.radio.station.clone();
@@ -1584,6 +1901,13 @@ impl AppState {
     }
 
     fn now_playing(&self) -> NowPlaying {
+        if !self.source_reported {
+            return waiting_now("等待设备上报音源", "音频模块尚未上报当前音源", "—");
+        }
+        // 导航是主机本地应用，模块离线时仍可继续；其余音源一律显示未连接。
+        if self.source != Source::Navigation && !self.link.online {
+            return waiting_now("音频模块未连接", "串口数据不可用", self.source.label());
+        }
         match self.source {
             Source::Radio => {
                 let radio = &self.radio;
@@ -1613,12 +1937,16 @@ impl AppState {
                     badge: radio.band.label(),
                 }
             }
-            Source::Usb => media_now(&self.usb, "USB"),
-            Source::Ipod => media_now(&self.ipod, "iPod"),
+            Source::Usb => {
+                media_now(&self.usb, "USB", self.syncing(SYNC_USB_TRACKS), self.link.online)
+            }
+            Source::Ipod => {
+                media_now(&self.ipod, "iPod", self.syncing(SYNC_IPOD_TRACKS), self.link.online)
+            }
             Source::Bluetooth => {
-                if self.bt.connected {
-                    media_now(&self.bt.player, "BT")
-                } else {
+                if !self.bt.reported {
+                    waiting_now("等待模块上报蓝牙状态", "音频模块在线", "BT")
+                } else if !self.bt.connected {
                     NowPlaying {
                         title: "蓝牙未连接".to_string(),
                         artist: "在右侧设备列表中选择手机".to_string(),
@@ -1631,20 +1959,35 @@ impl AppState {
                         seekable: false,
                         badge: "BT",
                     }
+                } else {
+                    media_now(
+                        &self.bt.player,
+                        "BT",
+                        self.syncing(SYNC_BT_TRACKS),
+                        self.link.online,
+                    )
                 }
             }
-            Source::Aux => NowPlaying {
-                title: "AUX 输入".to_string(),
-                artist: "3.5mm 模拟线路 · 外部音源".to_string(),
-                album: format!("输入增益 {}%", self.aux.gain),
-                duration_ms: 0,
-                position_ms: 0,
-                duration_text: "LIVE".to_string(),
-                position_text: "外部输入".to_string(),
-                playing: true,
-                seekable: false,
-                badge: "AUX",
-            },
+            Source::Aux => {
+                if !self.aux.reported {
+                    waiting_now("等待模块上报 AUX 状态", "音频模块在线", "AUX")
+                } else if self.link.present & radio_link::PRESENT_AUX == 0 {
+                    waiting_now("AUX 未接入", "模块未检测到线路输入", "AUX")
+                } else {
+                    NowPlaying {
+                        title: "AUX 输入".to_string(),
+                        artist: "3.5mm 模拟线路 · 外部音源".to_string(),
+                        album: format!("输入增益 {}%", self.aux.gain),
+                        duration_ms: 0,
+                        position_ms: 0,
+                        duration_text: "LIVE".to_string(),
+                        position_text: "外部输入".to_string(),
+                        playing: true,
+                        seekable: false,
+                        badge: "AUX",
+                    }
+                }
+            }
             Source::Navigation => {
                 let nav = &self.nav;
                 let total = nav.total();
@@ -1782,10 +2125,12 @@ impl AppState {
             rds_valid: radio.rds_valid,
             playing: radio.playing,
             online: link.online,
-            loading: link.syncing_stations || link.syncing_presets,
+            loading: self.syncing(SYNC_STATIONS) || self.syncing(SYNC_PRESETS),
             module: link.module.clone(),
             port: link.port.clone(),
             frames: link.frames,
+            stations_gen: radio.stations_gen,
+            presets_gen: radio.presets_gen,
             presets: radio
                 .presets
                 .iter()
@@ -1814,26 +2159,32 @@ impl AppState {
 }
 
 impl Bluetooth {
-    fn view(&self) -> BluetoothView {
+    fn view(&self, tracks_loading: bool, devices_loading: bool) -> BluetoothView {
         BluetoothView {
             connected: self.connected,
-            device: self.device,
+            device_id: self.device_id,
+            device: self.device().map(|d| d.name.clone()).unwrap_or_default(),
             devices: self
                 .devices
                 .iter()
                 .map(|d| BtDeviceView {
-                    name: d.name,
-                    kind: d.kind,
-                    connected: self.connected && d.name == self.device,
+                    id: d.id,
+                    name: d.name.clone(),
+                    kind: d.kind.label(),
+                    connected: self.connected && self.device_id == Some(d.id),
                 })
                 .collect(),
-            player: self.player.view(),
+            devices_reported: self.devices_gen > 0,
+            devices_gen: self.devices_gen,
+            state_reported: self.reported,
+            devices_loading,
+            player: self.player.view(tracks_loading),
         }
     }
 }
 
 impl Player {
-    fn view(&self) -> PlayerView {
+    fn view(&self, loading: bool) -> PlayerView {
         PlayerView {
             index: self.index,
             playing: self.playing,
@@ -1842,13 +2193,17 @@ impl Player {
             repeat_label: self.repeat.label(),
             count: self.tracks.len(),
             position_ms: self.position_ms,
+            duration_ms: self.duration_ms,
+            reported: self.reported,
+            loading,
+            list_gen: self.list_gen,
             tracks: self
                 .tracks
                 .iter()
                 .map(|t| TrackView {
-                    title: t.title,
-                    artist: t.artist,
-                    album: t.album,
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                    album: t.album.clone(),
                     duration_ms: t.duration_ms,
                     duration_text: fmt_ms(t.duration_ms),
                 })
@@ -1857,32 +2212,78 @@ impl Player {
     }
 }
 
-fn media_now(player: &Player, badge: &'static str) -> NowPlaying {
-    match player.current() {
-        Some(track) => NowPlaying {
-            title: track.title.to_string(),
-            artist: track.artist.to_string(),
-            album: track.album.to_string(),
-            duration_ms: track.duration_ms,
-            position_ms: player.position_ms,
-            duration_text: fmt_ms(track.duration_ms),
-            position_text: fmt_ms(player.position_ms),
-            playing: player.playing,
-            seekable: true,
-            badge,
-        },
-        None => NowPlaying {
-            title: "无可用曲目".to_string(),
-            artist: "请检查存储设备".to_string(),
+fn waiting_now(title: &str, artist: &str, badge: &'static str) -> NowPlaying {
+    NowPlaying {
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album: String::new(),
+        duration_ms: 0,
+        position_ms: 0,
+        duration_text: "--:--".to_string(),
+        position_text: "--:--".to_string(),
+        playing: false,
+        seekable: false,
+        badge,
+    }
+}
+
+fn media_now(player: &Player, badge: &'static str, loading: bool, online: bool) -> NowPlaying {
+    if loading {
+        return NowPlaying {
+            title: "正在同步曲库".to_string(),
+            artist: "等待模块传完曲目列表".to_string(),
             album: String::new(),
-            duration_ms: 0,
-            position_ms: 0,
-            duration_text: "--:--".to_string(),
+            duration_ms: player.duration_ms,
+            position_ms: player.position_ms,
+            duration_text: if player.duration_ms > 0 {
+                fmt_ms(player.duration_ms)
+            } else {
+                "--:--".to_string()
+            },
             position_text: "--:--".to_string(),
             playing: false,
             seekable: false,
             badge,
+        };
+    }
+    if !player.reported {
+        return waiting_now("等待模块上报播放状态", "音频模块在线 · 等待播放状态", badge);
+    }
+
+    let track = player.current();
+    let duration = if player.duration_ms > 0 {
+        player.duration_ms
+    } else {
+        track.map(|t| t.duration_ms).unwrap_or(0)
+    };
+    let position = if duration > 0 {
+        player.position_ms.min(duration)
+    } else {
+        player.position_ms
+    };
+    NowPlaying {
+        title: track
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| String::from("等待曲库上报")),
+        artist: track
+            .map(|t| t.artist.clone())
+            .unwrap_or_else(|| String::from("音频模块在线 · 等待曲目元数据")),
+        album: track.map(|t| t.album.clone()).unwrap_or_default(),
+        duration_ms: duration,
+        position_ms: position,
+        duration_text: if duration > 0 {
+            fmt_ms(duration)
+        } else {
+            "--:--".to_string()
         },
+        position_text: if duration > 0 {
+            fmt_ms(position)
+        } else {
+            "--:--".to_string()
+        },
+        playing: online && player.playing,
+        seekable: online && duration > 0,
+        badge,
     }
 }
 
@@ -1904,10 +2305,12 @@ struct ServerMsg {
 struct StateView {
     source: Source,
     source_label: &'static str,
+    source_reported: bool,
     volume: u8,
     muted: bool,
     notice: String,
     events: Vec<String>,
+    device: DeviceView,
     now: NowPlaying,
     radio: RadioView,
     usb: PlayerView,
@@ -1915,6 +2318,26 @@ struct StateView {
     bt: BluetoothView,
     aux: AuxView,
     navigation: NavView,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceView {
+    /// 本次运行是否启用了串口（`--no-serial` 为 false）
+    enabled: bool,
+    /// 收到过合法状态帧
+    online: bool,
+    /// 端口已打开但模块可能还没说话
+    port_open: bool,
+    port: String,
+    baud: u32,
+    module: String,
+    frames: u64,
+    proto: u8,
+    /// 可用音源位图
+    present: u8,
+    source_reported: bool,
+    volume_reported: bool,
+    muted_reported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1957,6 +2380,8 @@ struct RadioView {
     port: String,
     /// 已收到的上报帧数，用于判断模块是不是真的在说话
     frames: u64,
+    stations_gen: u64,
+    presets_gen: u64,
     presets: Vec<PresetView>,
     stations: Vec<StationView>,
 }
@@ -1990,14 +2415,21 @@ struct PlayerView {
     repeat_label: &'static str,
     count: usize,
     position_ms: u64,
+    duration_ms: u64,
+    /// 是否收到过 PLAYER
+    reported: bool,
+    /// 该 section 曲库是否正在同步
+    loading: bool,
+    /// 曲库版本号
+    list_gen: u64,
     tracks: Vec<TrackView>,
 }
 
 #[derive(Debug, Serialize)]
 struct TrackView {
-    title: &'static str,
-    artist: &'static str,
-    album: &'static str,
+    title: String,
+    artist: String,
+    album: String,
     duration_ms: u64,
     duration_text: String,
 }
@@ -2005,15 +2437,24 @@ struct TrackView {
 #[derive(Debug, Serialize)]
 struct BluetoothView {
     connected: bool,
-    device: &'static str,
+    device_id: Option<u8>,
+    device: String,
     devices: Vec<BtDeviceView>,
+    /// 设备列表是否已上报（END 或流式合并过）
+    devices_reported: bool,
+    devices_gen: u64,
+    /// 是否收到过 BT_STATE（与 flattened PlayerView.reported 区分开）
+    state_reported: bool,
+    /// 设备列表正在同步（与 flattened PlayerView.loading 区分开）
+    devices_loading: bool,
     #[serde(flatten)]
     player: PlayerView,
 }
 
 #[derive(Debug, Serialize)]
 struct BtDeviceView {
-    name: &'static str,
+    id: u8,
+    name: String,
     kind: &'static str,
     connected: bool,
 }
@@ -2022,6 +2463,8 @@ struct BtDeviceView {
 struct AuxView {
     gain: u8,
     level: u8,
+    reported: bool,
+    present: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2098,7 +2541,7 @@ enum Command {
     SelectTrack { index: usize },
     ToggleShuffle,
     CycleRepeat,
-    ConnectDevice { index: usize },
+    ConnectDevice { device_id: u8 },
     SetAuxGain { value: u8 },
     SelectDestination { index: usize },
     NavZoom { delta: i8 },
@@ -2170,7 +2613,13 @@ impl App {
         state.attach_link(tx, port, baud);
     }
 
-    /// 主循环：推进播放 + 应用收音模块上报 + 广播快照。
+    /// `--no-serial` 开发模式：没有模块，但导航仍可本地演示。
+    fn enable_dev_mode(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.enable_dev_mode();
+    }
+
+    /// 主循环：推进导航 + 应用音频模块上报 + 广播快照。
     ///
     /// 上报事件**不单独起任务抢锁**，而是在这同一次持锁里排空。这样全局只剩
     /// `spawn_ticker` 与 `on_command` 两处碰这把 `Mutex`，两处都不持锁跨 `await`，
@@ -2294,19 +2743,19 @@ async fn handle_socket(socket: WebSocket, app: App) {
 const USAGE: &str = "\
 用法：car-infotainment [选项]
 
-  --serial <端口>   收音模块串口。Windows 形如 COM5，Linux 形如 /dev/ttyUSB0
+  --serial <端口>   音频模块串口。Windows 形如 COM5，Linux 形如 /dev/ttyUSB0
                     （等价于环境变量 SERIAL_PORT）
-  --baud <波特率>   默认 115200（等价于环境变量 SERIAL_BAUD）
+  --baud <波特率>   默认 921600（等价于环境变量 SERIAL_BAUD；适配器不支持时显式覆盖）
   --port <端口>     HTTP 监听端口，默认 8899（等价于环境变量 PORT）
-  --no-serial       不启用收音机串口，仅供开发 / CI：收音机页恒显示未连接
+  --no-serial       不启用音频模块串口，仅供开发 / CI：音频源恒显示未连接，
+                    导航仍可本地进入和演示
   --help, -h        显示本帮助
 
-收音机的波段、频率、台名、RDS、信号强度、电台列表、预设全部来自模块上报，
-主机不再自造数据。因此既没给 --serial / SERIAL_PORT、又没给 --no-serial 时，
-程序直接退出。";
+收音机、USB、蓝牙、iPod、AUX 的状态全部来自模块上报，主机不再自造数据。
+因此既没给 --serial / SERIAL_PORT、又没给 --no-serial 时，程序直接退出。";
 
 struct Options {
-    /// `None` 表示本次运行不启用收音机串口（仅 `--no-serial`）
+    /// `None` 表示本次运行不启用音频模块串口（仅 `--no-serial`）
     serial: Option<String>,
     baud: u32,
     http_port: u16,
@@ -2354,7 +2803,7 @@ fn parse_options() -> Result<Options, String> {
         });
         if serial.is_none() {
             return Err(
-                "未指定收音模块串口。用 --serial COM5 指定；开发 / CI 场景请显式加 --no-serial"
+                "未指定音频模块串口。用 --serial COM5 指定；开发 / CI 场景请显式加 --no-serial"
                     .to_string(),
             );
         }
@@ -2371,7 +2820,7 @@ fn parse_options() -> Result<Options, String> {
 
     Ok(Options {
         serial,
-        baud: baud.unwrap_or(115_200),
+        baud: baud.unwrap_or(921_600),
         http_port: http_port.unwrap_or(8899),
     })
 }
@@ -2420,13 +2869,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.attach_radio(handle.tx, handle.port, handle.baud);
             }
             Err(reason) => {
-                eprintln!("启动失败：打不开收音模块串口 {reason}");
+                eprintln!("启动失败：打不开音频模块串口 {reason}");
                 eprintln!("\n{USAGE}");
                 print_available_ports();
                 exit(1);
             }
         },
-        None => println!("已按 --no-serial 启动：收音机数据源关闭，页面会显示模块未连接。"),
+        None => {
+            app.enable_dev_mode();
+            println!("已按 --no-serial 启动：音频源数据显示未连接，导航仍可本地演示。");
+        }
     }
 
     app.clone().spawn_ticker(events);
@@ -2449,8 +2901,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  WebSocket：ws://127.0.0.1:{port}/ws");
     println!("  状态快照：http://127.0.0.1:{port}/api/state");
     match &options.serial {
-        Some(name) => println!("  收音模块串口：{name} @ {}（协议见 docs/radio-serial-protocol.md）", options.baud),
-        None => println!("  收音模块串口：未启用"),
+        Some(name) => println!("  音频模块串口：{name} @ {}（协议见 docs/serial-protocol.md）", options.baud),
+        None => println!("  音频模块串口：未启用（开发模式）"),
     }
 
     axum::serve(listener, router).await?;
@@ -2462,669 +2914,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // -- 收音机串口链路 ----------------------------------------------------
-    //
-    // 以下测试全部不碰硬件：只把 radio_tx 换成一对内存通道，
-    // 再直接调用 apply_up 喂已解码的上报消息。
-
-    /// 造一个"接了假串口"的状态机。
-    ///
-    /// 注意此时 `link.online` 仍是 `false`（没发过 `Online`），所以音量走的是
-    /// "本机回落"那条路。要测"等模块上报"的行为，再调一次 [`bring_online`]。
-    fn state_with_link() -> (AppState, mpsc::Receiver<Vec<u8>>) {
-        let (tx, rx) = mpsc::channel(64);
-        let mut state = AppState::new();
-        state.attach_link(tx, "COM9".to_string(), 115_200);
-        (state, rx)
-    }
-
-    /// 补上握手：发 `Online`，并把它自动带出的两条 QUERY 排掉。
-    ///
-    /// 不把 `Online` 塞进 `state_with_link()` 是因为那会让所有测试的下行队列
-    /// 凭空多出两帧、`seq` 从 2 起算，连带打断那些按 seq 断言的用例。
-    fn bring_online(state: &mut AppState, rx: &mut mpsc::Receiver<Vec<u8>>) {
-        state.apply_up(LinkEvent::Online {
-            port: "COM9".to_string(),
-            baud: 115_200,
-        });
-        assert_eq!(take_id(rx), radio_link::DOWN_QUERY_STATUS);
-        assert_eq!(take_id(rx), radio_link::DOWN_QUERY_LIST);
-        assert!(rx.try_recv().is_err(), "握手只应发这两条");
-        assert!(state.link.online && state.link.port_open);
-    }
-
-    /// 解出最近下发的一帧 payload（去掉帧头、长度与校验），顺带验一次校验和。
-    fn take_payload(rx: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
-        let frame = rx.try_recv().expect("应当有一条下发指令");
-        assert_eq!(frame.len(), 7, "三字节 payload 的指令帧共 7 字节");
-        assert_eq!((frame[0], frame[1], frame[2]), (radio_link::SOH, radio_link::SOL, 3));
-        assert_eq!(frame[6], radio_link::checksum(3, &frame[3..6]), "校验和与帧体不一致");
-        frame[3..6].to_vec()
-    }
-
-    fn status(band: u8, raw: u16, signal: u8, flags: u8, volume: u8) -> LinkEvent {
-        LinkEvent::Up(UpMsg::Status(radio_link::Status {
-            band,
-            freq_raw: raw,
-            signal,
-            volume,
-            stereo: flags & radio_link::FLAG_STEREO != 0,
-            locked: flags & radio_link::FLAG_LOCKED != 0,
-            playing: flags & radio_link::FLAG_PLAYING != 0,
-            rds_valid: flags & radio_link::FLAG_RDS != 0,
-        }))
-    }
-
-    #[test]
-    fn serial_status_mirrors_into_radio() {
-        let (mut state, _rx) = state_with_link();
-        assert!(!state.radio.reported, "初值应当是还没上报");
-
-        state.apply_up(status(BAND_FM, 1017, 89, 0x0F, 28));
-        assert_eq!(state.radio.band, Band::Fm);
-        assert_eq!(state.radio.freq, 101.7);
-        assert_eq!(state.radio.signal, 89);
-        assert!(state.radio.stereo && state.radio.has_signal);
-        assert!(state.radio.playing && state.radio.rds_valid);
-        assert!(state.radio.reported);
-        assert_eq!(state.link.frames, 1);
-
-        // 上报不得伪装成主机指令：revision 语义是"指令版本"，只该在 apply() 里动
-        assert_eq!(state.revision, 0);
-    }
-
-    #[test]
-    fn serial_values_are_clamped_not_trusted() {
-        let (mut state, _rx) = state_with_link();
-        // FM 线码 9999 → 999.9 MHz，明显越界
-        state.apply_up(status(BAND_FM, 9999, 250, radio_link::FLAG_LOCKED, 250));
-        assert_eq!(state.radio.freq, Band::Fm.max());
-        assert_eq!(state.radio.signal, 100);
-
-        // AM 线码 100 → 100 kHz，低于波段下限
-        state.apply_up(status(BAND_AM, 100, 0, 0, 28));
-        assert_eq!(state.radio.freq, Band::Am.min());
-    }
-
-    #[test]
-    fn serial_unknown_band_is_dropped_with_a_fault_count() {
-        let (mut state, _rx) = state_with_link();
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 28));
-        let before = (state.radio.freq, state.link.faults);
-
-        state.apply_up(status(0x77, 999, 99, 0xFF, 20));
-        assert_eq!(state.radio.freq, before.0, "非法波段不得改动已有状态");
-        assert_eq!(state.link.faults, before.1 + 1);
-        assert!(state.notice.contains("未知波段"));
-    }
-
-    #[test]
-    fn serial_illegal_preset_slot_is_dropped() {
-        let (mut state, _rx) = state_with_link();
-        for slot in [0u8, PRESET_MAX + 1] {
-            state.apply_up(LinkEvent::Up(UpMsg::Preset {
-                slot,
-                band: BAND_FM,
-                freq_raw: 1017,
-                label: "越界槽位".to_string(),
-            }));
-        }
-        assert!(state.radio.presets.is_empty());
-        assert_eq!(state.link.faults, 2);
-    }
-
-    #[test]
-    fn station_list_swaps_atomically_at_list_end() {
-        let (mut state, _rx) = state_with_link();
-        state.radio.put_station(Station {
-            band: Band::Fm,
-            freq: 88.7,
-            name: "旧列表电台".to_string(),
-        });
-
-        let station = |freq: u16, name: &str| {
-            LinkEvent::Up(UpMsg::Station {
-                band: BAND_FM,
-                freq_raw: freq,
-                name: name.to_string(),
-            })
-        };
-        let sync = |phase: u8| {
-            LinkEvent::Up(UpMsg::ListSync {
-                begin: phase == radio_link::SYNC_BEGIN,
-                stations: true,
-                presets: false,
-            })
-        };
-
-        state.apply_up(sync(radio_link::SYNC_BEGIN));
-        state.apply_up(station(915, "新电台一"));
-        state.apply_up(station(1017, "新电台二"));
-        // BEGIN 之后、END 之前，生效列表必须还是旧的：否则 UI 会闪成空
-        assert_eq!(state.radio.stations.len(), 1);
-        assert_eq!(state.radio.stations[0].name, "旧列表电台");
-        assert!(state.link.syncing_stations);
-
-        state.apply_up(sync(radio_link::SYNC_END));
-        assert_eq!(state.radio.stations.len(), 2);
-        assert_eq!(state.radio.stations[1].name, "新电台二");
-        assert!(!state.link.syncing_stations);
-    }
-
-    #[test]
-    fn station_frames_merge_without_list_sync() {
-        let (mut state, _rx) = state_with_link();
-        let push = |freq: u16, name: &str| {
-            LinkEvent::Up(UpMsg::Station {
-                band: BAND_FM,
-                freq_raw: freq,
-                name: name.to_string(),
-            })
-        };
-        // 不守 BEGIN/END 时序的模块：直接流式上报，同样要能收敛
-        state.apply_up(push(1017, "城市音乐台"));
-        state.apply_up(push(1017, "城市音乐台（改名）"));
-        state.apply_up(push(887, "中央音乐之声"));
-
-        assert_eq!(state.radio.stations.len(), 2, "同频点应覆盖而不是追加");
-        assert_eq!(state.radio.stations[0].name, "城市音乐台（改名）");
-    }
-
-    #[test]
-    fn radio_commands_are_encoded_and_queued_with_increasing_seq() {
-        let (mut state, mut rx) = state_with_link();
-
-        state.apply(Command::SetBand { band: Band::Am });
-        // payload = 消息号 81 + seq 0 + 波段 01
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SET_BAND, 0, BAND_AM]);
-        assert_eq!(state.revision, 1);
-
-        state.apply(Command::Tune { direction: Direction::Up });
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_TUNE_STEP, 1, 1]);
-
-        state.apply(Command::SeekStation { direction: Direction::Down });
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SEEK, 2, 0]);
-
-        state.apply(Command::SelectPreset { slot: 3 });
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SELECT_PRESET, 3, 3]);
-
-        state.apply(Command::SelectStation { band: Band::Fm, freq: 101.7 });
-        let frame = rx.try_recv().expect("应有 SET_FREQ 下发").to_vec();
-        assert_eq!(frame[2], 5, "SET_FREQ payload 是 5 字节");
-        assert_eq!(
-            frame[3..8].to_vec(),
-            vec![radio_link::DOWN_SET_FREQ, 4, BAND_FM, 0x03, 0xF9]
-        );
-        assert_eq!(frame[8], radio_link::checksum(5, &frame[3..8]));
-    }
-
-    #[test]
-    fn same_band_repeat_does_not_spam_the_port() {
-        let (mut state, mut rx) = state_with_link();
-        state.apply_up(status(BAND_FM, 1017, 80, 0, 28));
-        state.apply(Command::SetBand { band: Band::Fm });
-        assert!(rx.try_recv().is_err(), "已在该波段时不该再发一帧");
-        assert!(state.notice.contains("已在"));
-    }
-
-    #[test]
-    fn volume_follows_the_module_not_the_request() {
-        let (mut state, mut rx) = state_with_link();
-        bring_online(&mut state, &mut rx);
-        let before = state.volume;
-
-        // 请求音量 = 只下发，本地数字不动。模块可能限幅、可能压根没执行，
-        // 主机先跳一个数过去就是骗人。
-        state.apply(Command::SetVolume { value: 30 });
-        assert_eq!(state.volume, before, "模块还没上报，主机不能先跳");
-        assert!(state.notice.contains("已下发"));
-        // seq 0/1 是握手时自动发的两条 QUERY，所以这里是 2
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SET_VOLUME, 2, 30]);
-
-        // 上报回来才生效
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 30));
-        assert_eq!(state.volume, 30);
-
-        // 模块不配合（只肯到 24）：跟着模块，不跟着自己的请求
-        state.apply(Command::SetVolume { value: 40 });
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SET_VOLUME, 3, 40]);
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 24));
-        assert_eq!(state.volume, 24, "上报值才是真值");
-
-        // 越界上报照钳
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 250));
-        assert_eq!(state.volume, VOLUME_MAX);
-
-        // 静音仍是主机侧的全局状态（它管六个音源，模块只管收音机那一路），
-        // 只是顺带告知模块
-        state.apply(Command::ToggleMute);
-        assert!(state.muted);
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SET_MUTE, 4, 1]);
-    }
-
-    /// 模块判离线后音量必须仍能本机生效，否则拔了线音量条就彻底冻死。
-    ///
-    /// 这里是"先本机应下、指令照发"：模块若只是沉默而非损坏，回来时会应用这条；
-    /// 真断了则在重连时连同积压一起丢掉。
-    #[test]
-    fn volume_falls_back_to_local_when_module_is_offline() {
-        let (mut state, mut rx) = state_with_link();
-        bring_online(&mut state, &mut rx);
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 20));
-        assert_eq!(state.volume, 20);
-
-        // 静默到判离线（探测两轮没人应）
-        let past = Duration::from_millis(RADIO_LINK_STALE_MS + 10);
-        state.link.last_rx = Some(Instant::now() - past);
-        state.link.probe_after = Some(Instant::now() - past);
-        state.link.missed_probes = RADIO_LINK_PROBE_MAX_MISSED;
-        state.tick(TICK_MS);
-        assert!(!state.link.online);
-
-        state.apply(Command::SetVolume { value: 8 });
-        assert_eq!(state.volume, 8, "离线时本机生效，音量条不能失灵");
-        assert!(state.notice.contains("本机生效"));
-        // 但指令仍然发了出去，等模块回来兑现
-        assert_eq!(take_payload(&mut rx), [radio_link::DOWN_SET_VOLUME, 2, 8]);
-    }
-
-    /// 连点 ±：上一次上报往往还没回来，基准必须是"最后一次请求的值"。
-    ///
-    /// 若每次都拿旧的 `volume` 算，连按五次 +1 五条指令全是同一个值，
-    /// 模块最终只 +1 —— 用户会觉得音量条失灵了。
-    #[test]
-    fn rapid_volume_steps_chain_off_the_last_request() {
-        let (mut state, mut rx) = state_with_link();
-        // 必须是在线态：离线会走本机回落分支，这条测试要验的正是"等上报"那条路
-        bring_online(&mut state, &mut rx);
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 10));
-        assert_eq!(state.volume, 10);
-
-        for _ in 0..5 {
-            state.apply(Command::VolumeStep { delta: 1 });
-        }
-        assert_eq!(state.volume, 10, "上报没回来之前，显示值不应自己动");
-        assert_eq!(state.volume_want, Some(15));
-        let mut sent = Vec::new();
-        while let Ok(frame) = rx.try_recv() {
-            sent.push(frame);
-        }
-        assert_eq!(sent.len(), 5, "五次点击就该发五条");
-        assert_eq!(sent.last().unwrap()[5], 15, "最后一条请求应累加到 15");
-
-        // 上报一回来，请求值作废，基准交还给真值
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 15));
-        assert_eq!(state.volume_want, None);
-        state.apply(Command::VolumeStep { delta: -1 });
-        assert_eq!(state.volume_want, Some(14));
-    }
-
-    /// 没有模块时音量必须仍能本地生效，否则界面音量条彻底冻死。
-    #[test]
-    fn volume_still_works_without_serial() {
-        let mut state = AppState::new();
-        state.apply(Command::SetVolume { value: 12 });
-        assert_eq!(state.volume, 12);
-        state.apply(Command::VolumeStep { delta: 3 });
-        assert_eq!(state.volume, 15);
-        assert_eq!(state.volume_want, None, "本地生效不该留下请求值");
-    }
-
-    #[test]
-    fn commands_without_serial_are_reported_not_panicked() {
-        // radio_tx = None：单元测试与 --no-serial 的默认路径
-        let mut state = AppState::new();
-        state.apply(Command::Tune { direction: Direction::Up });
-        assert!(state.notice.contains("未下发"));
-        assert_eq!(state.revision, 1, "仍算一次交互");
-    }
-
-    #[test]
-    fn link_silence_is_treated_as_offline() {
-        let (mut state, _rx) = state_with_link();
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 28));
-        assert!(state.link.online);
-
-        // 把 last_rx 拨到超时之外（模块静默，例如被拔掉）
-        state.link.last_rx = Some(Instant::now() - Duration::from_millis(RADIO_LINK_STALE_MS + 10));
-        state.tick(TICK_MS);
-        assert!(!state.link.online);
-        assert!(state.notice.contains("静默超时"));
-
-        // 再收到一帧就该立刻恢复在线
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 28));
-        assert!(state.link.online);
-    }
-
-    /// 取出下一条下发帧的消息号，顺带复核一次帧长与校验和。
-    fn take_id(rx: &mut mpsc::Receiver<Vec<u8>>) -> u8 {
-        let frame = rx.try_recv().expect("应当有一条下发指令");
-        let len = frame[2] as usize;
-        assert_eq!(frame.len(), len + 4, "帧长与 LEN 字段不一致");
-        assert_eq!(
-            frame[frame.len() - 1],
-            radio_link::checksum(len as u8, &frame[3..3 + len]),
-            "校验和与帧体不一致"
-        );
-        frame[3]
-    }
-
-    /// 端口没断、只是模块不说话：先探测，连着几次没人应才判离线。
-    ///
-    /// 两个方向都得守住：只应不答的模块（收到查询才回 STATUS）不能被永久判死，
-    /// 真拔了线的也不能一直显示在线。这条是拿虚拟串口对跑
-    /// `radio-sim.py --no-heartbeat` 时发现的，带心跳的模拟器和原有单测都盖不住。
-    #[test]
-    fn silent_module_is_probed_before_going_offline() {
-        let (mut state, mut rx) = state_with_link();
-        state.apply_up(LinkEvent::Online {
-            port: "COM9".to_string(),
-            baud: 115_200,
-        });
-        // 连接本身就算一次拉取，不该紧接着再补第三条
-        assert_eq!(take_id(&mut rx), radio_link::DOWN_QUERY_STATUS);
-        assert_eq!(take_id(&mut rx), radio_link::DOWN_QUERY_LIST);
-        assert!(rx.try_recv().is_err(), "刚连接完不应立刻重复探测");
-        assert!(state.link.online && state.link.port_open);
-
-        // 静默刚过阈值：先探一次，此刻仍算在线。
-        // last_rx 和 probe_after 是同一批帧一起刷新的，往回拨就一起拨。
-        let past = Duration::from_millis(RADIO_LINK_STALE_MS + 10);
-        state.link.last_rx = Some(Instant::now() - past);
-        state.link.probe_after = Some(Instant::now() - past);
-        state.tick(TICK_MS);
-        assert!(state.link.online, "第一次超时只是可疑，不能直接判离线");
-        assert_eq!(state.link.missed_probes, 1);
-        assert_eq!(
-            take_id(&mut rx),
-            radio_link::DOWN_QUERY_STATUS,
-            "静默后应当主动探测一次"
-        );
-
-        // 没到补探间隔时不重发，否则等于拿 QUERY 刷串口
-        state.tick(TICK_MS);
-        assert!(rx.try_recv().is_err(), "两次探测之间至少隔 RADIO_LINK_PROBE_MS");
-
-        // 再探一次仍无人应答：还没判死
-        let probe_ago = Duration::from_millis(RADIO_LINK_PROBE_MS);
-        state.link.probe_after = Some(Instant::now() - probe_ago);
-        state.tick(TICK_MS);
-        assert_eq!(state.link.missed_probes, 2);
-        assert!(state.link.online);
-        assert_eq!(take_id(&mut rx), radio_link::DOWN_QUERY_STATUS);
-
-        // 连着几次没人应，才真的判离线
-        state.link.probe_after = Some(Instant::now() - probe_ago);
-        state.tick(TICK_MS);
-        assert!(!state.link.online);
-        assert!(state.link.port_open, "判离线不等于端口断了");
-        assert!(state.notice.contains("静默超时"));
-
-        // 判完离线也别撒手，但节奏放缓到 RESUME：别在一条确定不通的线上猛发
-        state.tick(TICK_MS);
-        assert!(rx.try_recv().is_err(), "刚判离线不应立刻再探");
-        state.link.probe_after =
-            Some(Instant::now() - Duration::from_millis(RADIO_LINK_RESUME_MS));
-        state.tick(TICK_MS);
-        assert_eq!(take_id(&mut rx), radio_link::DOWN_QUERY_STATUS);
-
-        // 模块答话 → 恢复在线，并补拉一次列表：模块中途重启过的话，
-        // 主机手里那份电台表已经是上一个模块的了。
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 28));
-        assert!(state.link.online);
-        assert_eq!(state.link.missed_probes, 0, "有人答话，之前的沉默就不算数");
-        assert!(state.notice.contains("恢复上报"));
-        assert_eq!(take_id(&mut rx), radio_link::DOWN_QUERY_LIST);
-    }
-
-    /// 没启用串口时探测必须安静跳过，不能 panic 也不能改状态。
-    #[test]
-    fn probe_is_skipped_without_serial() {
-        let mut state = AppState::new();
-        state.link.online = true;
-        state.link.port_open = true;
-        state.link.last_rx =
-            Some(Instant::now() - Duration::from_millis(RADIO_LINK_STALE_MS + 10));
-        state.link.probe_after =
-            Some(Instant::now() - Duration::from_millis(RADIO_LINK_PROBE_MS + 10));
-        for _ in 0..4 {
-            state.tick(TICK_MS);
-        }
-        assert!(!state.link.online);
-        assert_eq!(state.seq, 0, "没有串口句柄时不应消耗任何下行序号");
-    }
-
-    #[test]
-    fn radio_view_shows_placeholder_before_first_report() {
-        let state = AppState::new();
-        let view = state.radio_view();
-        assert!(!view.reported);
-        assert_eq!(view.freq_display, "--.-", "没上报时不能亮一个 0.0 MHz 的假频点");
-        assert_eq!(view.station, "收音模块未连接", "拔线和没锁到台是两件事");
-        assert!(view.stations.is_empty() && view.presets.is_empty());
-
-        let now = state.now_playing();
-        assert_eq!(now.title, "收音模块未连接");
-        assert!(!now.playing);
-    }
-
-    /// 把 Python 模拟器（`tools/radio-sim.py`）实际产出的整段字节流喂给 Rust 拆帧器。
-    ///
-    /// 协议有两套独立实现：Rust 收发、Python 模拟。各自测试全绿不代表两边对帧的理解一致，
-    /// 所以这里用 Python 真产出的字节做交叉验证 —— 这段 hex 由
-    /// `python -I tools/radio-sim.py --dump-frames` 导出，包含启动 announce 与两条 QUERY 的应答，
-    /// 共 49 帧 997 字节。改了协议编码或模拟器电台表，这个测试会第一时间炸。
-    #[test]
-    fn interop_decodes_the_python_simulator_stream() {
-        fn unhex(s: &str) -> Vec<u8> {
-            (0..s.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-                .collect()
-        }
-
-        let stream = unhex(concat!(
-            "5AA50F0852482D464D313030204657322E31505AA5030600010A5AA51605000377E4B8ADE5A4AEE99FB3E4B990E4B98B",
-            "E5A3B0DD5AA51605000393E59F8EE5B882E4BAA4E9809AE5B9BFE692ADA95AA516050003CEE78EAFE79083E696B0E997",
-            "BBE8B584E8AEAFD75AA513050003F9E59F8EE5B882E99FB3E4B990E58FB0D15AA5100500040FE7BB8FE585B8E88081E6",
-            "AD8C835AA5130500041CE4BD93E882B2E79BB4E692ADE997B4175AA516050102D0E58D8EE5A48FE696B0E997BBE5B9BF",
-            "E692ADEF5AA51005010384E7BB8FE6B58EE4B98BE5A3B0575AA510050104BFE6888FE69BB2E9A291E98193225AA50306",
-            "01010B5AA5030600020B5AA5170401000377E4B8ADE5A4AEE99FB3E4B990E4B98BE5A3B0DE5AA5110402000393E59F8E",
-            "E5B882E4BAA4E9809A235AA51404030003F9E59F8EE5B882E99FB3E4B990E58FB0D45AA511040400040FE7BB8FE585B8",
-            "E88081E6AD8C875AA51104050102D0E58D8EE5A48FE696B0E997BB6C5AA51104060104BFE6888FE69BB2E9A291E98193",
-            "285AA5030601020C5AA507010003F95B0F16845AA51002E59F8EE5B882E99FB3E4B990E58FB0CF5AA524034349545920",
-            "4D5553494320C2B720E6999AE9AB98E5B3B0E99FB3E4B990E697B6E6AEB52B5AA507010003F9570F16805AA51002E59F",
-            "8EE5B882E99FB3E4B990E58FB0CF5AA5240343495459204D5553494320C2B720E6999AE9AB98E5B3B0E99FB3E4B990E6",
-            "97B6E6AEB52B5AA50F0852482D464D313030204657322E31505AA5030600010A5AA51605000377E4B8ADE5A4AEE99FB3",
-            "E4B990E4B98BE5A3B0DD5AA51605000393E59F8EE5B882E4BAA4E9809AE5B9BFE692ADA95AA516050003CEE78EAFE790",
-            "83E696B0E997BBE8B584E8AEAFD75AA513050003F9E59F8EE5B882E99FB3E4B990E58FB0D15AA5100500040FE7BB8FE5",
-            "85B8E88081E6AD8C835AA5130500041CE4BD93E882B2E79BB4E692ADE997B4175AA516050102D0E58D8EE5A48FE696B0",
-            "E997BBE5B9BFE692ADEF5AA51005010384E7BB8FE6B58EE4B98BE5A3B0575AA510050104BFE6888FE69BB2E9A291E981",
-            "93225AA5030601010B5AA5030600020B5AA5170401000377E4B8ADE5A4AEE99FB3E4B990E4B98BE5A3B0DE5AA5110402",
-            "000393E59F8EE5B882E4BAA4E9809A235AA51404030003F9E59F8EE5B882E99FB3E4B990E58FB0D45AA511040400040F",
-            "E7BB8FE585B8E88081E6AD8C875AA51104050102D0E58D8EE5A48FE696B0E997BB6C5AA51104060104BFE6888FE69BB2",
-            "E9A291E98193285AA5030601020C5AA507010003F9580F16815AA51002E59F8EE5B882E99FB3E4B990E58FB0CF5AA524",
-            "0343495459204D5553494320C2B720E6999AE9AB98E5B3B0E99FB3E4B990E697B6E6AEB52B",
-        ));
-
-        let (mut state, _rx) = state_with_link();
-        let mut reader = radio_link::FrameReader::new();
-        for payload in reader.push(&stream) {
-            let msg = radio_link::decode(&payload).expect("模拟器产的帧 Rust 必须能解");
-            state.apply_up(LinkEvent::Up(msg));
-        }
-
-        assert_eq!(reader.frames, 49, "应当正好解出 49 帧");
-        assert_eq!(reader.checksum_errors, 0, "两边校验和算法不一致");
-        assert_eq!(state.link.frames, 49);
-
-        assert_eq!(state.radio.band, Band::Fm);
-        assert_eq!(state.radio.freq, 101.7);
-        assert_eq!(state.radio.station, "城市音乐台");
-        assert_eq!(state.radio.signal, 88);
-        assert!(state.radio.stereo && state.radio.has_signal && state.radio.playing);
-        assert_eq!(state.link.module, "RH-FM100 FW2.1");
-
-        // 列表在 END 时才整块替换：9 家电台、6 个预设，预设按槽位有序
-        assert_eq!(state.radio.stations.len(), 9);
-        assert_eq!(state.radio.presets.len(), 6);
-        assert_eq!(state.radio.presets[4].slot, 5);
-        assert_eq!(state.radio.presets[4].band, Band::Am);
-        assert_eq!(state.radio.presets[4].freq, 720.0);
-
-        let view = state.radio_view();
-        assert_eq!(view.stations.len(), 6, "视图只应给出当前波段 FM 的 6 家");
-        assert_eq!(view.presets.len(), 6, "预设不分波段，6 个都在");
-        assert!(view.online && !view.loading && view.reported);
-    }
-
-    #[test]
-    fn ack_from_module_is_logged_without_touching_radio_state() {
-        let (mut state, _rx) = state_with_link();
-        state.apply_up(status(BAND_FM, 1017, 80, radio_link::FLAG_LOCKED, 28));
-        state.apply_up(LinkEvent::Up(UpMsg::Ack {
-            seq: 0,
-            cmd: radio_link::DOWN_SET_FREQ,
-            ok: false,
-        }));
-        assert_eq!(state.radio.freq, 101.7, "ACK 只该是回执，不该改状态");
-        assert!(state.notice.contains("SET_FREQ #0"));
-        assert!(state.notice.contains("被拒绝"));
-    }
-
-    #[test]
-    fn player_advances_and_stops_at_end() {
-        let mut rng = 1u64;
-        let mut player = Player::new(vec![
-            Track { title: "a", artist: "a", album: "a", duration_ms: 1000 },
-            Track { title: "b", artist: "b", album: "b", duration_ms: 1000 },
-        ]);
-        player.playing = true;
-        player.repeat = RepeatMode::Off;
-        player.tick(1200, &mut rng);
-        assert_eq!(player.index, 1);
-        assert_eq!(player.position_ms, 200);
-        player.tick(1200, &mut rng);
-        assert!(!player.playing);
-        assert_eq!(player.position_ms, 1000);
-    }
-
-    #[test]
-    fn repeat_one_restarts_same_track() {
-        let mut rng = 7u64;
-        let mut player = Player::new(vec![Track {
-            title: "a",
-            artist: "a",
-            album: "a",
-            duration_ms: 1000,
-        }]);
-        player.playing = true;
-        player.repeat = RepeatMode::One;
-        player.tick(1500, &mut rng);
-        assert_eq!(player.index, 0);
-        assert_eq!(player.position_ms, 500); // 单曲循环，溢出 500ms 顺延为新一圈进度
-        assert!(player.playing);
-    }
-
-    #[test]
-    fn volume_and_mute_interact() {
-        let mut state = AppState::new();
-        state.apply(Command::SetVolume { value: 99 });
-        assert_eq!(state.volume, VOLUME_MAX);
-        state.apply(Command::ToggleMute);
-        assert!(state.muted);
-        state.apply(Command::VolumeStep { delta: -1 });
-        assert!(!state.muted);
-        assert_eq!(state.volume, VOLUME_MAX - 1);
-    }
-
-    #[test]
-    fn radio_rejects_pause() {
-        let mut state = AppState::new();
-        assert_eq!(state.source, Source::Radio);
-        state.apply(Command::PlayPause);
-        assert!(state.notice.contains("无法暂停"));
-    }
-
-    #[test]
-    fn connecting_bluetooth_switches_source() {
-        let mut state = AppState::new();
-        state.apply(Command::ConnectDevice { index: 2 });
-        assert_eq!(state.source, Source::Bluetooth);
-        assert!(state.bt.connected);
-        assert_eq!(state.bt.device, "SoundCore 3");
-    }
-
-    #[test]
-    fn destinations_keep_steps_and_geometry_in_sync() {
-        for dest in DESTS.iter() {
-            assert_eq!(
-                dest.steps.len(),
-                dest.points.len() - 1,
-                "{} 的指引条数与路段数不一致",
-                dest.name
-            );
-            let cum = cumulative(dest.points);
-            assert_eq!(cum[0], 0.0);
-            assert!(cum[cum.len() - 1] > 500.0, "{} 的路线过短", dest.name);
-        }
-    }
-
-    #[test]
-    fn navigation_advances_and_arrives() {
-        let mut nav = Nav::new();
-        let mut rng = 5u64;
-        assert!(nav.navigating && !nav.arrived());
-        for _ in 0..600 {
-            nav.tick(TICK_MS, &mut rng);
-        }
-        assert!(nav.arrived());
-        assert!(!nav.navigating);
-        assert_eq!(nav.advance_mps(), 0.0);
-    }
-
-    #[test]
-    fn paused_navigation_holds_position() {
-        let mut state = AppState::new();
-        state.source = Source::Navigation;
-        state.apply(Command::PlayPause);
-        assert!(!state.nav.navigating);
-        let before = state.nav.traveled;
-        state.tick(4000);
-        assert_eq!(state.nav.traveled, before);
-    }
-
-    #[test]
-    fn selecting_destination_switches_source_and_restarts() {
-        let mut state = AppState::new();
-        let mut rng = 9u64;
-        state.source = Source::Navigation;
-        for _ in 0..10 {
-            state.nav.tick(TICK_MS, &mut rng);
-        }
-        assert!(state.nav.traveled > 0.0);
-
-        state.apply(Command::SelectDestination { index: 2 });
-        assert_eq!(state.source, Source::Navigation);
-        assert_eq!(state.nav.dest, 2);
-        assert_eq!(state.nav.traveled, 0.0);
-        assert!(state.nav.navigating);
-
-        let view = state.nav_view();
-        assert_eq!(view.destination, "滨江花园 · 家");
-        assert_eq!(view.progress, 0.0);
-        assert!(view.next_text.contains("向南"));
-    }
-
-    #[test]
-    fn nav_zoom_is_clamped() {
-        let mut state = AppState::new();
-        state.apply(Command::NavZoom { delta: 9 });
-        assert_eq!(state.nav.zoom, NAV_ZOOM_MAX);
-        state.apply(Command::NavZoom { delta: -9 });
-        assert_eq!(state.nav.zoom, 1);
-    }
-}
+mod tests;
