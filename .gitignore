@@ -1,3 +1,5 @@
 /target
 /.ra-target
 /.qwen/tmp
+__pycache__/
+*.pyc

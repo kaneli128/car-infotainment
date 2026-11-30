@@ -199,6 +199,27 @@ main {
   padding: 4px 4px 4px 2px;
 }
 
+/* 导航音源：让位给地图 —— 封面、曲目信息、进度条、transport 全部收起，
+   舞台只剩「地图 + 遥测」两行，地图吃掉中间全部可用空间。 */
+.stage.nav-mode {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "map"
+    "telemetry";
+  align-content: stretch;
+  gap: 12px;
+}
+
+.stage.nav-mode .art,
+.stage.nav-mode .meta,
+.stage.nav-mode .progress,
+.stage.nav-mode .transport { display: none; }
+
+.stage.nav-mode .telemetry { margin-top: 0; padding-top: 10px; }
+
+.stage.nav-mode .mapstage { display: block; }
+
 .art {
   grid-area: art;
   position: relative;
@@ -546,6 +567,17 @@ main {
   border-radius: 12px;
 }
 
+/* 预设未上报时的占位：横跨整行，别在 3 列网格里只占一格 */
+.slot-empty {
+  grid-column: 1 / -1;
+  padding: 11px;
+  border: 1px dashed var(--line-soft);
+  border-radius: 11px;
+  color: var(--text-faint);
+  font-size: 11px;
+  text-align: center;
+}
+
 /* AUX */
 .auxcard { display: flex; flex-direction: column; gap: 18px; }
 .auxcard p { margin: 0; font-size: 12px; line-height: 1.7; color: var(--text-faint); }
@@ -602,18 +634,51 @@ input[type="range"]::-moz-range-thumb {
   cursor: pointer;
 }
 
-/* 导航（离线模拟的高德地图） */
-.mapwrap {
+/* 导航（离线模拟的高德地图）：地图铺满中央舞台 */
+.mapstage {
+  display: none;
+  grid-area: map;
   position: relative;
-  flex: none;
-  height: 244px;
-  border-radius: 14px;
+  min-height: 0;
+  border-radius: var(--radius);
   overflow: hidden;
   border: 1px solid var(--line-soft);
   background: #0a1522;
-  box-shadow: inset 0 0 30px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow), inset 0 0 60px rgba(0, 0, 0, 0.5);
 }
-.mapwrap canvas { display: block; width: 100%; height: 100%; }
+.mapstage canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 地图放大后浮层按比例上调，否则沿用面板小图的字号会显得像贴了张便签 */
+.mapstage .map-turn {
+  left: 16px; top: 16px; right: auto;
+  max-width: min(62%, 520px);
+  gap: 14px;
+  padding: 13px 18px;
+  border-radius: 16px;
+}
+.mapstage .map-turn .arrow { width: 46px; height: 46px; border-radius: 13px; font-size: 25px; }
+.mapstage .map-turn-text b { font-size: 18px; }
+.mapstage .map-turn-text small { margin-top: 3px; font-size: 13px; }
+.mapstage .map-zoom { right: 16px; top: 16px; gap: 4px; padding: 5px; border-radius: 14px; }
+.mapstage .map-zoom button { width: 36px; height: 32px; font-size: 17px; border-radius: 9px; }
+.mapstage .map-zoom span { font-size: 11.5px; }
+.mapstage .map-hud {
+  left: 16px; bottom: 16px;
+  max-width: calc(100% - 32px);
+  gap: 26px;
+  padding: 12px 20px;
+  border-radius: 15px;
+}
+.mapstage .map-hud span { min-width: 0; }
+.mapstage .map-hud small { font-size: 10px; letter-spacing: 1.4px; }
+.mapstage .map-hud b { font-size: 16px; white-space: nowrap; }
+/* 右下角留给 canvas 内绘制的比例尺，HUD 只占左下。 */
 
 .map-turn {
   position: absolute;
@@ -697,6 +762,7 @@ input[type="range"]::-moz-range-thumb {
 
 .navscroll {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;

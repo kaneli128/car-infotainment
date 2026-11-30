@@ -134,6 +134,8 @@ function render(msg) {
   // 播放键：收音机 / AUX 不支持暂停，按钮变暗但仍可点击（服务端会返回说明）
   const isNav = st.source === 'navigation';
   const nav = st.navigation;
+  // 导航源整块舞台交给地图：封面、曲目信息、进度条、transport 一并收起
+  $('stage').classList.toggle('nav-mode', isNav);
   $('playIcon').innerHTML = now.playing ? PAUSE_PATH : PLAY_PATH;
   $('playBtn').classList.toggle('dim', !now.seekable && !isNav);
   $('playBtn').title = isNav
@@ -184,10 +186,19 @@ function panelKey(st) {
   return [
     st.source,
     st.radio.band, st.radio.freq,
+    // 电台列表/预设现在由模块经串口上报：条数、内容、链路状态都得进指纹。
+    // 只算条数不够 —— 模块重扫后同样数量的电台换了台名，面板不会重建，
+    // 界面上就一直是旧台名。列表最多二十来条，拼一下的开销可以忽略。
+    st.radio.online, st.radio.loading,
+    st.radio.stations.map((s) => `${s.freq}:${s.name}`).join(','),
+    st.radio.presets.map((p) => `${p.slot}:${p.freq}:${p.label}`).join(','),
     st.radio.presets.map((p) => (p.active ? 1 : 0)).join(''),
     st.usb.index, st.usb.tracks.length, st.usb.shuffle, st.usb.repeat,
     st.ipod.index, st.ipod.tracks.length, st.ipod.shuffle, st.ipod.repeat,
     st.bt.connected, st.bt.device, st.bt.index, st.bt.tracks.length, st.bt.shuffle, st.bt.repeat,
+    // 目的地变了要整块重建面板：各目的地的指引条数和文案都不同，逐条打补丁容易漏。
+    // 地图已经移到中央舞台，重建右侧面板不会再冲掉 canvas 位图。
+    st.navigation.destination,
   ].join('|');
 }
 
@@ -240,21 +251,32 @@ function radioPanel(st) {
   const r = st.radio;
   const step = r.band === 'fm' ? '0.1' : '9';
 
-  const presets = r.presets.map((p) => `
+  // 列表由模块经串口上报，没上报之前是空的 —— 要明说原因，
+  // 留一片空白会让人以为是程序坏了，而不是模块没接上。
+  const presets = r.presets.length
+    ? r.presets.map((p) => `
     <button class="preset ${p.active ? 'active' : ''}" data-action="select_preset" data-slot="${p.slot}">
       <small>P${p.slot}</small><b>${esc(p.label)}</b><em>${esc(p.freq_text)}</em>
-    </button>`).join('');
+    </button>`).join('')
+    : '<div class="slot-empty">预设未上报</div>';
 
-  const stations = r.stations.map((s) => `
+  const stations = r.stations.length
+    ? r.stations.map((s) => `
     <button class="row ${s.active ? 'active' : ''}" data-action="select_station" data-band="${s.band}" data-freq="${s.freq}">
       <span class="idx">${s.band.toUpperCase()}</span>
       <span class="tt"><b>${esc(s.name)}</b><small>${esc(s.freq_text)}</small></span>
       ${s.active ? '<span class="eq"><i></i><i></i><i></i></span>' : '<span class="dur">—</span>'}
-    </button>`).join('');
+    </button>`).join('')
+    : `<div class="empty">${r.online
+        ? (r.loading ? '正在接收模块电台列表…' : '模块尚未上报电台列表<br />可点搜台让模块重新扫描')
+        : '收音模块未连接<br />串口数据不可用'}</div>`;
+
+  const link = `<span class="chip ${r.online ? 'on' : ''}" title="${esc(r.port || '未启用串口')}${r.module ? ' · ' + esc(r.module) : ''}">${
+    r.online ? '模块在线' : '模块未连接'}</span>`;
 
   return `
     <div class="panel-head">
-      <h2>收音机</h2>
+      <h2>收音机 ${link}</h2>
       <div class="seg">
         <button data-action="set_band" data-band="fm" class="${r.band === 'fm' ? 'active' : ''}">FM</button>
         <button data-action="set_band" data-band="am" class="${r.band === 'am' ? 'active' : ''}">AM</button>
@@ -264,7 +286,7 @@ function radioPanel(st) {
     <div class="freqbox">
       <div class="freq"><b>${esc(r.freq_display)}</b><small>${esc(r.unit)}</small></div>
       <div class="fmeta">
-        <span class="dot ${r.stereo ? 'on' : ''}">${r.stereo ? '立体声' : '单声道'}</span>
+        <span class="dot ${r.stereo ? 'on' : ''}">${r.reported ? (r.stereo ? '立体声' : '单声道') : '未上报'}</span>
         <span class="sigbar"><i style="width:${r.signal}%" data-signal></i></span>
       </div>
     </div>
@@ -385,31 +407,11 @@ function navPanel(st) {
       <span class="dur">${esc(s.distance_text)}</span>
     </div>`).join('');
 
+  // 地图本体在中央舞台（index.html 里的 .mapstage），右侧只留列表与途经指引。
   return `
     <div class="panel-head">
       <h2>高德地图 · 导航</h2>
       <span class="chip" id="navState">${nav.arrived ? '已到达' : nav.navigating ? '导航中' : '已暂停'}</span>
-    </div>
-
-    <div class="mapwrap">
-      <canvas id="mapCanvas"></canvas>
-      <div class="map-turn">
-        <span class="arrow">${nav.arrived ? '✓' : '↱'}</span>
-        <div class="map-turn-text">
-          <b id="navStep">${esc(nav.next_text)}</b>
-          <small id="navStepDist">${nav.arrived ? '导航结束' : `前方 ${esc(nav.next_distance_text)}`}</small>
-        </div>
-      </div>
-      <div class="map-zoom">
-        <button data-action="nav_zoom" data-delta="1" title="放大">＋</button>
-        <span id="navZoom">${nav.zoom}×</span>
-        <button data-action="nav_zoom" data-delta="-1" title="缩小">－</button>
-      </div>
-      <div class="map-hud">
-        <span><small>剩余</small><b id="navRemain">${esc(nav.remaining_text)}</b></span>
-        <span><small>预计</small><b id="navEta">${esc(nav.eta_text)}</b></span>
-        <span><small>车速</small><b id="navSpeed">${nav.arrived ? '—' : `${nav.speed_kmh} km/h`}</b></span>
-      </div>
     </div>
 
     <div class="navscroll">
@@ -417,22 +419,25 @@ function navPanel(st) {
       <div class="list">${dests}</div>
       <h3>途经指引</h3>
       <div class="list">${steps}</div>
-      <p class="field-note map-note">路线由服务端按 8× 倍率推进，离线生成，不联网、无需 Key。</p>
+      <p class="field-note map-note">地图显示在中间区域。路线由服务端按 8× 倍率推进，离线生成，不联网、无需 Key。</p>
     </div>`;
 }
 
-/* 地图是 canvas：只在文字 / 类名上打补丁，避免整块面板重建把画布冲掉。 */
+/* 地图浮层在中央舞台、列表在右侧面板，两边都只打文字 / 类名补丁，
+   绝不重建 canvas，否则每 250ms 位图都会被冲掉一次。 */
 function updateNav(st) {
   const nav = st.navigation;
   const panel = $('panel');
 
   const patch = (id, text) => {
-    const el = panel.querySelector(`#${id}`);
+    const el = document.getElementById(id);
     if (el) el.textContent = text;
   };
 
+  patch('navDest', nav.destination);
   patch('navStep', nav.next_text);
   patch('navStepDist', nav.arrived ? '导航结束' : `前方 ${nav.next_distance_text}`);
+  patch('navArrow', nav.arrived ? '✓' : '↱');
   patch('navRemain', nav.remaining_text);
   patch('navEta', nav.eta_text);
   patch('navSpeed', nav.arrived ? '—' : `${nav.speed_kmh} km/h`);
@@ -524,11 +529,11 @@ function drawMap() {
     minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
   }
 
-  // 路线只铺在浮层之间的空白区，避免被顶部转向卡片和底部 HUD 遮住
-  const insetL = 12;
-  const insetR = 12;
-  const insetT = 60;
-  const insetB = 44;
+  // 路线只铺在浮层之间的空白区，避免被左上转向卡片和左下 HUD 遮住
+  const insetL = 20;
+  const insetR = 20;
+  const insetT = 104;
+  const insetB = 88;
   const vw = Math.max(40, w - insetL - insetR);
   const vh = Math.max(40, h - insetT - insetB);
   const fit = Math.min(

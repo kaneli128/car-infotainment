@@ -77,7 +77,31 @@
       </button>
     </nav>
 
-    <section class="stage">
+    <section class="stage" id="stage">
+      <!-- 导航音源独占舞台：地图常驻 DOM，靠 .stage.nav-mode 切换显隐，
+           这样切来切去都不会重建 canvas，绘制上下文与位图都能保留。 -->
+      <div class="mapstage" aria-label="导航地图">
+        <canvas id="mapCanvas"></canvas>
+        <div class="map-turn">
+          <span class="arrow" id="navArrow">↱</span>
+          <div class="map-turn-text">
+            <b id="navStep">等待导航数据…</b>
+            <small id="navStepDist">—</small>
+          </div>
+        </div>
+        <div class="map-zoom">
+          <button data-action="nav_zoom" data-delta="1" title="放大">＋</button>
+          <span id="navZoom">1×</span>
+          <button data-action="nav_zoom" data-delta="-1" title="缩小">－</button>
+        </div>
+        <div class="map-hud">
+          <span><small>目的地</small><b id="navDest">—</b></span>
+          <span><small>剩余</small><b id="navRemain">—</b></span>
+          <span><small>预计</small><b id="navEta">—</b></span>
+          <span><small>车速</small><b id="navSpeed">—</b></span>
+        </div>
+      </div>
+
       <div class="art" id="art">
         <div class="art-glow"></div>
         <div class="art-glyph" id="artGlyph"></div>

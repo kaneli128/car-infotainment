@@ -32,9 +32,22 @@ foreach ($cmd in $lines) {
   Start-Sleep -Milliseconds 300
 }
 
-$null = Receive-Msg
-$last = Receive-Msg
+# While we were sending, the server kept pushing frames at 4Hz and they piled up
+# in the socket buffer. Reading a fixed count therefore returned the *oldest*
+# queued frame -- i.e. the snapshot from connect time, from before every command
+# we just sent. Drain for a short window instead and keep the newest frame.
+$last = $null
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while ($sw.ElapsedMilliseconds -lt 900) {
+  $m = Receive-Msg
+  if ($null -eq $m) { break }
+  $last = $m
+}
 $ws.Dispose()
 
-$summary = 'source={0} title={1} index={2} playing={3} notice={4}' -f $last.state.source, $last.state.now.title, $last.state.now.position_ms, $last.state.now.playing, $last.state.notice
+if ($null -eq $last) { Write-Host 'no state frame received'; exit 1 }
+$summary = 'rev={0} source={1} title={2} playing={3} radio={4}/{5} station={6} online={7} notice={8}' -f `
+  $last.revision, $last.state.source, $last.state.now.title, $last.state.now.playing, `
+  $last.state.radio.band, $last.state.radio.freq_display, $last.state.radio.station, `
+  $last.state.radio.online, $last.state.notice
 Write-Host $summary

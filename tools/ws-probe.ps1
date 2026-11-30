@@ -1,7 +1,17 @@
 ﻿# WebSocket 端到端探针：连接服务端，发送真实指令，校验回推状态。
-# 用法：pwsh -File tools/ws-probe.ps1 [-Uri ws://127.0.0.1:8899/ws]
+#
+# 用法：
+#   pwsh -File tools/ws-probe.ps1                 # 不依赖收音模块，收音机闭环项 SKIP
+#   pwsh -File tools/ws-probe.ps1 -Radio          # 需先起 tools/radio-sim.py，跑完整闭环
+#   pwsh -File tools/ws-probe.ps1 -Uri ws://127.0.0.1:9000/ws
+#
+# 收音机的波段/频率/电台列表现在全部由模块经串口上报，主机不再自造数据，
+# 所以"发指令 → 频率变成 720/729/900"这几项必须有模拟模块在环才能成立。
 
-param([string]$Uri = "ws://127.0.0.1:8899/ws")
+param(
+  [string]$Uri = "ws://127.0.0.1:8899/ws",
+  [switch]$Radio
+)
 
 $ErrorActionPreference = 'Stop'
 $ct = [System.Threading.CancellationToken]::None
@@ -71,7 +81,8 @@ Send-Cmd @{ command = 'play_pause' }
 $s = Wait-State { param($m) -not $m.state.now.playing }
 Check '暂停播放' ($null -ne $s) "playing=$($s.state.now.playing) notice=$($s.state.notice)"
 
-# 5) 音量
+# 5) 音量：真值来自模块上报；无模块或已判离线时主机本机生效。
+# 两条路径最终都能到 30，所以这项不依赖 -Radio。
 Send-Cmd @{ command = 'set_volume'; value = 30 }
 $s = Wait-State { param($m) $m.state.volume -eq 30 }
 Check '设置音量=30' ($null -ne $s) "volume=$($s.state.volume)"
@@ -84,20 +95,47 @@ Send-Cmd @{ command = 'volume_step'; delta = -1 }
 $s = Wait-State { param($m) -not $m.state.muted }
 Check '音量步进自动解除静音' ($null -ne $s) "volume=$($s.state.volume) muted=$($s.state.muted)"
 
-# 7) 收音机预设（AM 台）
+# 7) 收音机：链路字段齐备，指令走串口下发
+$props = $first.state.radio.PSObject.Properties.Name
+Check '收音机快照含链路字段' (
+  $props -contains 'online' -and $props -contains 'reported' -and
+  $props -contains 'frames' -and $props -contains 'loading' -and $props -contains 'module'
+) "online=$($first.state.radio.online) reported=$($first.state.radio.reported) stations=$($first.state.radio.stations.Count)"
+
+# 下发路径不依赖模块在不在：无论"已下发"还是"未下发（串口未启用）"，
+# 提示文案都会带上这条动作的描述。
 Send-Cmd @{ command = 'select_preset'; slot = 5 }
-$s = Wait-State { param($m) $m.state.radio.band -eq 'am' -and $m.state.radio.freq -eq 720 }
-Check '预设 P5 → AM 720' ($null -ne $s) "freq=$($s.state.radio.freq_text) station=$($s.state.radio.station) stereo=$($s.state.radio.stereo)"
+$s = Wait-State { param($m) $m.state.notice -like '*调用预设 P5*' }
+Check '预设指令进入下发路径' ($null -ne $s) "notice=$($s.state.notice)"
 
-# 8) 调谐步进（AM 步长 9kHz）
-Send-Cmd @{ command = 'tune'; direction = 'up' }
-$s = Wait-State { param($m) $m.state.radio.freq -eq 729 }
-Check 'AM 步进 +9kHz' ($null -ne $s) "freq=$($s.state.radio.freq_text)"
+if ($Radio) {
+  # 上报是异步的：先等列表到位，否则下面几条会在空列表上断言
+  $s = Wait-State { param($m) $m.state.radio.online -and $m.state.radio.stations.Count -gt 0 }
+  Check '模块上报电台列表' ($null -ne $s) ("stations={0} presets={1} frames={2} module={3}" -f
+    $s.state.radio.stations.Count, $s.state.radio.presets.Count, $s.state.radio.frames, $s.state.radio.module)
 
-# 9) 搜台应跳过非法频点落到已知电台
-Send-Cmd @{ command = 'seek_station'; direction = 'up' }
-$s = Wait-State { param($m) $m.state.radio.freq -eq 900 }
-Check 'AM 搜台 → 900kHz' ($null -ne $s) "station=$($s.state.radio.station) signal=$($s.state.radio.signal)"
+  # 7a) 预设 P5 = AM 720，状态由模块回报后才变
+  Send-Cmd @{ command = 'select_preset'; slot = 5 }
+  $s = Wait-State { param($m) $m.state.radio.band -eq 'am' -and $m.state.radio.freq -eq 720 }
+  Check '预设 P5 → AM 720' ($null -ne $s) "freq=$($s.state.radio.freq_text) station=$($s.state.radio.station)"
+
+  # 7b) 步进 +9kHz → 729（不是已知电台，模块应报未锁定）
+  Send-Cmd @{ command = 'tune'; direction = 'up' }
+  $s = Wait-State { param($m) $m.state.radio.freq -eq 729 }
+  Check 'AM 步进 +9kHz' ($null -ne $s) "freq=$($s.state.radio.freq_text) has_signal=$($s.state.radio.has_signal)"
+
+  # 7c) 搜台跳过空频点，落到下一个已知电台 900
+  Send-Cmd @{ command = 'seek_station'; direction = 'up' }
+  $s = Wait-State { param($m) $m.state.radio.freq -eq 900 }
+  Check 'AM 搜台 → 900kHz' ($null -ne $s) "station=$($s.state.radio.station) signal=$($s.state.radio.signal)"
+
+  # 7d) 音量以模块上报为准：这条能过，说明模拟器确实把 volume 带在 STATUS 里回来了
+  Send-Cmd @{ command = 'set_volume'; value = 18 }
+  $s = Wait-State { param($m) $m.state.volume -eq 18 }
+  Check '音量随模块上报生效' ($null -ne $s) "volume=$($s.state.volume) frames=$($s.state.radio.frames)"
+} else {
+  Write-Host '  [SKIP] 预设/步进/搜台的闭环断言：收音机状态现由模块上报，需加 -Radio 并先起 tools/radio-sim.py'
+}
 
 # 10) 蓝牙连接（index=1 → HUAWEI P60），应自动切到蓝牙音源
 Send-Cmd @{ command = 'connect_device'; index = 1 }
