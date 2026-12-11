@@ -35,6 +35,7 @@
 //!
 //! 帧格式与消息表见 `docs/serial-protocol.md`，编解码在 [`radio_link`]，
 //! 收发线程在 [`radio_serial`]。端口打不开时程序直接退出，除非显式 `--no-serial`。
+//! 测试github连接
 
 mod radio_link;
 mod radio_serial;
